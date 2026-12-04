@@ -66,7 +66,7 @@ func (r *IssuerReconciler) newIssuer() (client.Object, error) {
 // +kubebuilder:rbac:groups=horizon.evertrust.io,resources=issuers;clusterissuers,verbs=*
 // +kubebuilder:rbac:groups=horizon.evertrust.io,resources=issuers/finalizers;clusterissuers/finalizers,verbs=update
 // +kubebuilder:rbac:groups=horizon.evertrust.io,resources=issuers/status;clusterissuers/status,verbs=get;patch;update
-// +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=core,resources=secrets,verbs=get
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=cert-manager.io,resources=signers,verbs=approve
 
