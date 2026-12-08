@@ -926,8 +926,160 @@ var _ = Describe("Manager", Ordered, func() {
 			Expect(err).NotTo(HaveOccurred(), "Failed to get tinyproxy stats")
 			Expect(requestCount).To(BeNumerically(">", 1))
 		})
+
+		// The tests deploy the controller with kustomize. This context replaces its RBAC with the one the
+		// Helm chart renders when secretAccess.restrictToNamespaces is true, for the same release names.
+		Context("with Secret access restricted to namespaces by the chart", Ordered, func() {
+			const (
+				allowedNamespace = "secret-access-allowed"
+				deniedNamespace  = "secret-access-denied"
+				clusterIssuer    = "secret-access-clusterissuer"
+				issuer           = "secret-access-issuer"
+				certificate      = "secret-access-certificate"
+			)
+
+			canGetSecrets := func(ns string) string {
+				cmd := exec.Command("kubectl", "auth", "can-i", "get", "secrets", "-n", ns,
+					"--as", fmt.Sprintf("system:serviceaccount:%s:%s", namespace, serviceAccountName))
+				// kubectl exits with 1 when the answer is no: only the answer matters here.
+				output, _ := utils.Run(cmd)
+				return strings.TrimSpace(output)
+			}
+
+			BeforeAll(func() {
+				By("creating a namespace where Issuers are allowed and one where they are not")
+				for _, ns := range []string{allowedNamespace, deniedNamespace} {
+					_, err := utils.Run(exec.Command("kubectl", "create", "ns", ns))
+					Expect(err).NotTo(HaveOccurred(), "Failed to create namespace %s", ns)
+				}
+
+				By("applying the chart RBAC with Secret access restricted to the allowed namespace")
+				utils.ApplyManifestContent(renderChartRBAC(true, allowedNamespace))
+				Expect(canGetSecrets(namespace)).To(Equal("yes"), "cluster resource namespace")
+				Expect(canGetSecrets(allowedNamespace)).To(Equal("yes"), "allowed Issuer namespace")
+				Expect(canGetSecrets(deniedNamespace)).To(Equal("no"), "namespace not listed in the chart values")
+			})
+
+			AfterAll(func() {
+				if skipCleanup {
+					return
+				}
+
+				By("restoring the default chart RBAC")
+				utils.ApplyManifestContent(renderChartRBAC(false))
+				_, _ = utils.Run(exec.Command("kubectl", "delete", "-n", namespace, "--ignore-not-found",
+					"role/horizon-issuer-manager-secrets-role", "rolebinding/horizon-issuer-manager-secrets-rolebinding"))
+
+				By("removing the test issuers and namespaces")
+				_, _ = utils.Run(exec.Command("kubectl", "delete", "clusterissuers.horizon.evertrust.io", clusterIssuer,
+					"--ignore-not-found"))
+				_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", allowedNamespace, deniedNamespace,
+					"--ignore-not-found"))
+			})
+
+			It("lets a ClusterIssuer read its Secret in the cluster resource namespace", func() {
+				utils.ApplyManifestContent(horizonCredentials(namespace) + "---\n" + horizonIssuer("ClusterIssuer", clusterIssuer, ""))
+				Eventually(utils.WaitForIssuerReady("clusterissuers.horizon.evertrust.io/"+clusterIssuer, ""),
+					3*time.Minute, time.Second).Should(Succeed())
+			})
+
+			It("lets an Issuer in an allowed namespace issue a certificate", func() {
+				utils.ApplyManifestContent(horizonCredentials(allowedNamespace) + "---\n" +
+					horizonIssuer("Issuer", issuer, allowedNamespace))
+				Eventually(utils.WaitForIssuerReady("issuers.horizon.evertrust.io/"+issuer, allowedNamespace),
+					3*time.Minute, time.Second).Should(Succeed())
+
+				utils.ApplyManifestContent(fmt.Sprintf(`apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: %[1]s
+  namespace: %[2]s
+spec:
+  commonName: %[1]s.org
+  secretName: %[1]s
+  issuerRef:
+    group: horizon.evertrust.io
+    kind: Issuer
+    name: %[3]s
+`, certificate, allowedNamespace, issuer))
+				verifyCertificateReady := func(g Gomega) {
+					cmd := exec.Command("kubectl", "get", "certificates/"+certificate, "-n", allowedNamespace,
+						"-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status}")
+					output, err := utils.Run(cmd)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(output).To(Equal("True"), "Certificate %s not ready", certificate)
+				}
+				Eventually(verifyCertificateReady, 3*time.Minute, time.Second).Should(Succeed())
+			})
+
+			It("reports why an Issuer in another namespace cannot read its Secret", func() {
+				utils.ApplyManifestContent(horizonCredentials(deniedNamespace) + "---\n" +
+					horizonIssuer("Issuer", issuer, deniedNamespace))
+				verifyIssuerReportsForbidden := func(g Gomega) {
+					cmd := exec.Command("kubectl", "get", "issuers.horizon.evertrust.io/"+issuer, "-n", deniedNamespace,
+						"-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status} {.status.conditions[?(@.type=='Ready')].message}")
+					output, err := utils.Run(cmd)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(output).To(HavePrefix("False "), "Issuer %s should not be ready", issuer)
+					g.Expect(output).To(ContainSubstring("failed to get Secret containing Issuer credentials"))
+					g.Expect(output).To(ContainSubstring("forbidden"))
+				}
+				Eventually(verifyIssuerReportsForbidden, 3*time.Minute, time.Second).Should(Succeed())
+			})
+		})
 	})
 })
+
+// renderChartRBAC renders the manager ClusterRole of the Helm chart, and its Secret Roles when restricted
+// is true, for a release whose names match the kustomize deployment of these tests.
+func renderChartRBAC(restricted bool, issuerNamespaces ...string) string {
+	args := []string{"template", "horizon-issuer", "deploy/chart", "--namespace", namespace,
+		"--show-only", "templates/rbac/manager-role.yaml"}
+	if restricted {
+		args = append(args,
+			"--show-only", "templates/rbac/manager-secrets-role.yaml",
+			"--set", "secretAccess.restrictToNamespaces=true",
+			"--set", "secretAccess.issuerNamespaces={"+strings.Join(issuerNamespaces, ",")+"}")
+	}
+	cmd := exec.Command("helm", args...)
+	dir, err := utils.GetProjectDir()
+	Expect(err).NotTo(HaveOccurred())
+	cmd.Dir = dir
+	// Output, not utils.Run: a helm warning on stderr must not end up in the manifest.
+	output, err := cmd.Output()
+	Expect(err).NotTo(HaveOccurred(), "Failed to render the chart RBAC")
+	return string(output)
+}
+
+// horizonCredentials returns the Secret holding the Horizon credentials in the given namespace.
+func horizonCredentials(ns string) string {
+	return fmt.Sprintf(`apiVersion: v1
+kind: Secret
+metadata:
+  name: horizon-credentials
+  namespace: %s
+stringData:
+  username: administrator
+  password: horizon
+`, ns)
+}
+
+// horizonIssuer returns an Issuer or a ClusterIssuer that authenticates with horizonCredentials.
+func horizonIssuer(kind, name, ns string) string {
+	namespaceLine := ""
+	if ns != "" {
+		namespaceLine = "\n  namespace: " + ns
+	}
+	return fmt.Sprintf(`apiVersion: horizon.evertrust.io/v1beta1
+kind: %s
+metadata:
+  name: %s%s
+spec:
+  url: http://horizon.horizon.svc.cluster.local:9000
+  profile: issuer
+  authSecretName: horizon-credentials
+`, kind, name, namespaceLine)
+}
 
 // horizonAPI calls the Horizon instance running in the cluster as the administrator and returns
 // the response body. Horizon is only reachable from inside the cluster, so the call goes through a

@@ -72,6 +72,21 @@ manager:
   ##
   tolerations: []
 
+## Access of the controller to Secrets.
+## The controller reads one Secret per issuer: the one named in spec.authSecretName.
+##
+secretAccess:
+  # When false, the controller can read Secrets in every namespace.
+  # When true, it can only read Secrets in:
+  # - the cluster resource namespace, for ClusterIssuers: the value of
+  #   --cluster-resource-namespace in manager.args, or the release namespace;
+  # - each namespace in issuerNamespaces, for Issuers.
+  # An Issuer in any other namespace cannot read its Secret and is not Ready.
+  restrictToNamespaces: false
+  # Namespaces where Issuers are created. Each one must exist before the
+  # chart is installed or upgraded. Only used when restrictToNamespaces is true.
+  issuerNamespaces: []
+
 ## Helper RBAC roles for managing custom resources
 ##
 rbacHelpers:

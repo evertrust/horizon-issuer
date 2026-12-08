@@ -48,3 +48,27 @@ Dynamically calculates safe truncation to ensure total name length <= 63 chars.
 {{- printf "%s-%s" $fullname $suffix | trunc 63 | trimSuffix "-" }}
 {{- end }}
 {{- end }}
+
+{{/*
+Namespace where the controller reads the Secrets of ClusterIssuers.
+Takes the value of --cluster-resource-namespace from manager.args, in either the
+"--flag=value" or the "--flag value" form, with one or two dashes. When the flag
+is repeated, the last value wins, as in the controller. Without the flag, or with
+an empty value, the controller uses its own namespace: the release namespace.
+*/}}
+{{- define "horizon-issuer.clusterResourceNamespace" -}}
+{{- $namespace := "" }}
+{{- $takeNext := false }}
+{{- range .Values.manager.args }}
+{{- $arg := toString . }}
+{{- if $takeNext }}
+{{- $namespace = $arg }}
+{{- $takeNext = false }}
+{{- else if or (eq $arg "--cluster-resource-namespace") (eq $arg "-cluster-resource-namespace") }}
+{{- $takeNext = true }}
+{{- else if regexMatch "^--?cluster-resource-namespace=" $arg }}
+{{- $namespace = regexReplaceAll "^--?cluster-resource-namespace=" $arg "" }}
+{{- end }}
+{{- end }}
+{{- default .Release.Namespace $namespace }}
+{{- end }}
