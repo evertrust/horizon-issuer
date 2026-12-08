@@ -16,8 +16,6 @@ rules:
   - secrets
   verbs:
   - get
-  - list
-  - watch
 - apiGroups:
   - cert-manager.io
   resources:
