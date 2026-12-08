@@ -2,8 +2,8 @@ apiVersion: v2
 name: horizon-issuer
 description: Issue certificates seamlessly using Horizon and cert-manager.
 type: application
-version: 2.0.2
-appVersion: 2.0.2
+version: 2.1.0
+appVersion: 2.1.0
 sources:
   - https://github.com/evertrust/horizon-issuer
 annotations:

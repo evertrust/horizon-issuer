@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.1.0](https://github.com/evertrust/horizon-issuer/compare/2.0.2...2.1.0) (2026-12-08)
+
+
+### Features
+
+* **chart:** restrict Secret read access to the namespaces that need it ([#91](https://github.com/evertrust/horizon-issuer/issues/91)) ([6fe32a3](https://github.com/evertrust/horizon-issuer/commit/6fe32a3c82f64b2f6d505fe1fc8a01c0ce850160))
+
+
+### Bug Fixes
+
+* read Secrets directly instead of caching every Secret ([#88](https://github.com/evertrust/horizon-issuer/issues/88)) ([e257c6c](https://github.com/evertrust/horizon-issuer/commit/e257c6c1bfb998e25a257deca7efe3038849e2b5))
+
 ## [2.0.2](https://github.com/evertrust/horizon-issuer/compare/2.0.1...2.0.2) (2026-11-26)
 
 
