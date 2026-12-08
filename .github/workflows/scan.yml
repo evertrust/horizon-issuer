@@ -15,12 +15,10 @@ concurrency:
 
 jobs:
   discover-releases:
-    runs-on: runs-on=${{ github.run_id }}/runner=evertrust
+    runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
-      - uses: runs-on/action@v2
-
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -33,14 +31,12 @@ jobs:
 
   dependency-scan:
     needs: discover-releases
-    runs-on: runs-on=${{ github.run_id }}/runner=evertrust
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.discover-releases.outputs.matrix) }}
 
     steps:
-      - uses: runs-on/action@v2
-
       - name: Fetch secrets via Vault
         uses: hashicorp/vault-action@v2
         with:
