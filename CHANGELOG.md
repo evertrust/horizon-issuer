@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.1.1](https://github.com/evertrust/horizon-issuer/compare/2.1.0...2.1.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **deps:** bump Go to 1.27.5 and golang.org/x/net to v0.64.0 ([#92](https://github.com/evertrust/horizon-issuer/issues/92)) ([ef3acad](https://github.com/evertrust/horizon-issuer/commit/ef3acad0b1998486fbbf3d658af843b5f88cb959))
+
 ## [2.1.0](https://github.com/evertrust/horizon-issuer/compare/2.0.2...2.1.0) (2026-12-08)
 
 
