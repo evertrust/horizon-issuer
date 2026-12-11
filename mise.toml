@@ -1,5 +1,5 @@
 [tools]
-go = "1.27.4"
+go = "1.27.5"
 "aqua:helm/helm" = "4.1.0"
 "aqua:kubernetes-sigs/kind" = "0.31.0"
 golangci-lint = "2.15.0"
