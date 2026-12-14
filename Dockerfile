@@ -12,7 +12,9 @@ COPY go.sum go.sum
 # secret, never as a build argument, e.g.
 #   docker build --secret id=trustcore_token,env=TRUSTCORE_READ_TOKEN .
 # The token only lives in the environment of this RUN: it is in no layer and no git config. The
-# builder stage holds the module sources: never push it or export its cache to a registry.
+# builder stage holds the module sources: never push it or export its cache to a registry or to
+# the GitHub Actions cache. .github/workflows/test-dockerfile.yml builds this file in CI and checks
+# that the token is not in the image.
 ENV GOPRIVATE=github.com/evertrust/trustcore
 # cache deps before building and copying source so that we don't need to re-download as much
 # and so that source changes don't invalidate our downloaded layer

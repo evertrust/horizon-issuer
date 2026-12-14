@@ -21,6 +21,13 @@ inputs:
     description: Vault auth path (vars.VAULT_AUTH_PATH)
     required: true
 
+outputs:
+  token:
+    description: >-
+      The read-only trustcore token, masked in the logs, for builds that cannot use the git config
+      of the runner (a Docker build). Pass it only as a BuildKit secret, never as a build argument.
+    value: ${{ steps.trustcore-token.outputs.token }}
+
 runs:
   using: composite
   steps:
