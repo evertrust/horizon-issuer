@@ -10,9 +10,21 @@ jobs:
   test:
     name: Run on Ubuntu
     runs-on: ubuntu-latest
+    # id-token: Vault login for the TrustCore GitHub App credentials.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Clone the code
         uses: actions/checkout@v4
+
+      # Read access to the private trustcore module. Keep it before any step that runs go.
+      - name: Authenticate the private Go modules
+        uses: ./.github/actions/private-go-modules
+        with:
+          vault-addr: ${{ vars.VAULT_ADDR }}
+          vault-auth-method: ${{ vars.VAULT_AUTH_METHOD }}
+          vault-auth-path: ${{ vars.VAULT_AUTH_PATH }}
 
       - name: Setup Mise
         uses: jdx/mise-action@v2

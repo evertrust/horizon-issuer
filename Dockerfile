@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Build the manager binary
 FROM golang:1.27 AS builder
 ARG TARGETOS
@@ -7,9 +8,19 @@ WORKDIR /workspace
 # Copy the Go Modules manifests
 COPY go.mod go.mod
 COPY go.sum go.sum
+# github.com/evertrust/trustcore is private: pass a token with read access to it as a BuildKit
+# secret, never as a build argument, e.g.
+#   docker build --secret id=trustcore_token,env=TRUSTCORE_READ_TOKEN .
+# The token only lives in the environment of this RUN: it is in no layer and no git config. The
+# builder stage holds the module sources: never push it or export its cache to a registry.
+ENV GOPRIVATE=github.com/evertrust/trustcore
 # cache deps before building and copying source so that we don't need to re-download as much
 # and so that source changes don't invalidate our downloaded layer
-RUN go mod download
+RUN --mount=type=secret,id=trustcore_token,required=true \
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.https://x-access-token:$(cat /run/secrets/trustcore_token)@github.com/evertrust/trustcore.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/evertrust/trustcore" \
+    go mod download
 
 # Copy the Go source (relies on .dockerignore to filter)
 COPY . .

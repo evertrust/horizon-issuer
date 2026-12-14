@@ -1,12 +1,12 @@
 module github.com/evertrust/horizon-issuer
 
-go 1.27.0
+go 1.27.4
 
 toolchain go1.27.5
 
 require (
 	github.com/cert-manager/cert-manager v1.19.6
-	github.com/evertrust/horizon-go/v2 v2.11.0
+	github.com/evertrust/horizon-go/v2 v2.11.5
 	github.com/go-logr/logr v1.4.4
 	github.com/onsi/ginkgo/v2 v2.22.0
 	github.com/onsi/gomega v1.36.1
@@ -29,6 +29,7 @@ require (
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/emicklei/go-restful/v3 v3.13.0 // indirect
 	github.com/evanphx/json-patch/v5 v5.9.11 // indirect
+	github.com/evertrust/trustcore v0.0.0-20261210160859-24ff0e0a2808 // indirect
 	github.com/felixge/httpsnoop v1.0.4 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect
 	github.com/fxamacker/cbor/v2 v2.9.0 // indirect
