@@ -30,6 +30,7 @@ import (
 	"github.com/evertrust/horizon-go/v2/models"
 	"github.com/evertrust/horizon-go/v2/utils"
 	"github.com/evertrust/horizon-issuer/api/v1beta1"
+	"github.com/evertrust/trustcore/x509cert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 )
@@ -336,11 +337,17 @@ var errRevokeCertificate = errors.New("unable to revoke certificate on Horizon")
 // certificateIsRevoked looks the leaf certificate up on Horizon by its PEM and reports whether
 // Horizon holds it as revoked.
 func (r *HorizonIssuer) certificateIsRevoked(ctx context.Context, certificatePem []byte) (bool, error) {
-	leaf, err := leafCertificateDER(certificatePem)
+	// The request holds the leaf first, followed by the rest of the chain when there is one.
+	// PEMToDER rather than ParsePEM: the leaf is only sent back to Horizon, so its DER is not
+	// parsed, and a certificate that crypto/x509 refuses can still be looked up.
+	ders, err := x509cert.PEMToDER(certificatePem)
+	if err == nil && len(ders) == 0 {
+		err = x509cert.ErrNoCertificate
+	}
 	if err != nil {
 		return false, fmt.Errorf("certificate of the request: %w", err)
 	}
-	leafPem := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf}))
+	leafPem := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ders[0]}))
 
 	found, _, err := r.Client.CertificateAPI.CertificateFind(ctx).
 		CertificateFindRequest(models.FindCertificateByPemAsCertificateFindRequest(models.NewFindCertificateByPem(leafPem))).
@@ -353,21 +360,6 @@ func (r *HorizonIssuer) certificateIsRevoked(ctx context.Context, certificatePem
 	}
 
 	return found.Certificate.GetRevoked(), nil
-}
-
-// leafCertificateDER returns the first certificate of a PEM bundle. The request holds the leaf
-// first, followed by the rest of the chain when there is one.
-func leafCertificateDER(bundle []byte) ([]byte, error) {
-	for rest := bundle; ; {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			return nil, errors.New("no PEM certificate found")
-		}
-		if block.Type == "CERTIFICATE" {
-			return block.Bytes, nil
-		}
-	}
 }
 
 func (r *HorizonIssuer) handlePendingRequest() (result ctrl.Result, err error) {
