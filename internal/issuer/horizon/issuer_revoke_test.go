@@ -197,6 +197,65 @@ func TestRevokeCertificateLooksUpTheLeafOnly(t *testing.T) {
 	}
 }
 
+// Blocks that are not certificates are skipped, even when they come first: the leaf is the first
+// CERTIFICATE block.
+func TestRevokeCertificateSkipsBlocksThatAreNotCertificates(t *testing.T) {
+	leaf := newTestCertificatePEM(t, "leaf.example")
+	intermediate := newTestCertificatePEM(t, "intermediate.example")
+	// Not a real key: the lookup only reads the CERTIFICATE blocks.
+	other := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("not a key")}))
+
+	horizon := &fakeHorizonForRevoke{
+		revokeStatus: http.StatusBadRequest,
+		revokeBody:   alreadyRevokedResponse,
+		lookup:       horizonCertificate(leaf, true),
+	}
+	issuer, _ := newIssuerForServer(t, horizon)
+
+	certificateRequest := &cmapi.CertificateRequest{Status: cmapi.CertificateRequestStatus{Certificate: []byte(other + leaf + intermediate)}}
+	alreadyRevoked, err := issuer.RevokeCertificate(context.Background(), certificateRequest)
+	if err != nil {
+		t.Fatalf("RevokeCertificate() error = %v", err)
+	}
+	if !alreadyRevoked {
+		t.Error("alreadyRevoked = false, want true")
+	}
+	if got := horizon.lookupBody["pem"]; got != leaf {
+		t.Errorf("looked up PEM = %q, want the leaf only", got)
+	}
+}
+
+// Without a certificate in the request there is nothing to look up: the revocation error is
+// returned, with the reason the lookup was not made.
+func TestRevokeCertificateWithoutCertificateIsNotLookedUp(t *testing.T) {
+	for name, certificate := range map[string]string{
+		"empty":          "",
+		"blank":          " \n",
+		"no certificate": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("not a key")})),
+		"not PEM at all": "not a certificate",
+	} {
+		t.Run(name, func(t *testing.T) {
+			horizon := &fakeHorizonForRevoke{revokeStatus: http.StatusBadRequest, revokeBody: alreadyRevokedResponse}
+			issuer, _ := newIssuerForServer(t, horizon)
+
+			certificateRequest := &cmapi.CertificateRequest{Status: cmapi.CertificateRequestStatus{Certificate: []byte(certificate)}}
+			alreadyRevoked, err := issuer.RevokeCertificate(context.Background(), certificateRequest)
+			if !errors.Is(err, errRevokeCertificate) {
+				t.Fatalf("RevokeCertificate() error = %v, want it to say the revocation failed", err)
+			}
+			if !strings.Contains(err.Error(), "could not check whether it is already revoked") {
+				t.Errorf("RevokeCertificate() error = %q, want it to say the lookup was not made", err)
+			}
+			if alreadyRevoked {
+				t.Error("alreadyRevoked = true, want false")
+			}
+			if horizon.lookups != 0 {
+				t.Errorf("certificate looked up %d times, want 0", horizon.lookups)
+			}
+		})
+	}
+}
+
 func horizonCertificate(certificatePem string, revoked bool) *models.CertificateWithPermissionsResponse {
 	certificate := models.NewCertificate("certificate-id", certificatePem, "CN=test", false, "holder", "CN=test", "ec-256",
 		[]models.CertificateMetadata{}, "webra", 0, 0, "public-key-thumbprint", revoked, true, "01", "SHA256WITHECDSA",

@@ -1,0 +1,62 @@
+name: Test Dockerfile
+
+# The released images are built with ko (mise publish). This job keeps the Dockerfile building, and
+# checks that the trustcore token it receives ends up nowhere in the image.
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+
+jobs:
+  build:
+    name: Build the Dockerfile
+    runs-on: ubuntu-latest
+    # id-token: Vault login for the TrustCore GitHub App credentials.
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@v4
+
+      - name: Authenticate the private Go modules
+        id: private-go-modules
+        uses: ./.github/actions/private-go-modules
+        with:
+          vault-addr: ${{ vars.VAULT_ADDR }}
+          vault-auth-method: ${{ vars.VAULT_AUTH_METHOD }}
+          vault-auth-path: ${{ vars.VAULT_AUTH_PATH }}
+
+      # The token goes in as a BuildKit secret only. The image stays on this runner: no push, and no
+      # --cache-to, since the builder stage holds the trustcore sources and the GitHub cache of a
+      # public repository can be read by pull requests from forks.
+      - name: Build the image
+        env:
+          TRUSTCORE_READ_TOKEN: ${{ steps.private-go-modules.outputs.token }}
+        run: docker build --secret id=trustcore_token,env=TRUSTCORE_READ_TOKEN -t horizon-issuer:dockerfile-test .
+
+      # Each docker command writes to a file first, so that its failure fails the step instead of
+      # reading as "not found". grep -c prints a count, never the token.
+      - name: Check that the token is not in the image
+        shell: bash
+        env:
+          TRUSTCORE_READ_TOKEN: ${{ steps.private-go-modules.outputs.token }}
+        run: |
+          image=horizon-issuer:dockerfile-test
+          files="$RUNNER_TEMP/image-files.tar"
+          metadata="$RUNNER_TEMP/image-metadata.txt"
+          container=$(docker create "$image")
+          docker export "$container" -o "$files"
+          docker rm "$container" > /dev/null
+          docker history --no-trunc "$image" > "$metadata"
+          docker inspect "$image" >> "$metadata"
+          in_files=$(grep -a -c -F -- "$TRUSTCORE_READ_TOKEN" "$files" || true)
+          in_metadata=$(grep -c -F -- "$TRUSTCORE_READ_TOKEN" "$metadata" || true)
+          rm -f "$files" "$metadata"
+          echo "Token found in the image files: $in_files, in its history and config: $in_metadata"
+          if [ "$in_files" != 0 ] || [ "$in_metadata" != 0 ]; then
+            echo "::error::The trustcore token is in the image"
+            exit 1
+          fi
