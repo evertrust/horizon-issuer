@@ -39,7 +39,7 @@ runs:
         path: ${{ inputs.vault-auth-path }}
         secrets: |
           ci/data/global/TrustCore TRUSTCORE_APP_ID | TRUSTCORE_APP_ID ;
-          ci/data/global/TrustCore TRUSTSCORE_KEY | TRUSTCORE_APP_KEY ;
+          ci/data/global/TrustCore TRUSTCORE_KEY | TRUSTCORE_APP_KEY ;
 
     # Read-only token limited to evertrust/trustcore, valid one hour, masked in the logs.
     - name: Create a TrustCore GitHub App token
