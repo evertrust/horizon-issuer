@@ -19,7 +19,6 @@ package horizon
 import (
 	"context"
 	"net/http"
-	"strings"
 	"testing"
 
 	cmutil "github.com/cert-manager/cert-manager/pkg/api/util"
@@ -39,24 +38,7 @@ const (
 		"lastModificationDate":1,"profile":"issuer","registrationDate":1,"removeAt":1,"status":"pending","template":{}}`
 	enrollDeniedResponse = `{"module":"webra","workflow":"enroll","_id":"legacy-request-id","holderId":"holder",
 		"lastModificationDate":1,"profile":"issuer","registrationDate":1,"removeAt":1,"status":"denied","template":{}}`
-
-	leafPem = "-----BEGIN CERTIFICATE-----\nleaf\n-----END CERTIFICATE-----"
-	rootPem = "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----"
 )
-
-func trustchainResponse() string {
-	cert := func(pem string, selfSigned bool) string {
-		selfSignedValue := "false"
-		if selfSigned {
-			selfSignedValue = "true"
-		}
-		return `{"certificateSHAOneThumbprint":"sha1","certificateThumbprint":"sha256","dn":"CN=test","dnElements":[],
-			"extendedKeyUsages":[],"isExtendedKeyUsagesCritical":false,"isKeyUsagesCritical":false,"issuerDn":"CN=ca",
-			"keyType":"rsa-2048","keyUsages":[],"notAfter":1,"notBefore":1,"pem":"` + strings.ReplaceAll(pem, "\n", `\n`) + `",
-			"publicKeyThumbprint":"pk","selfSigned":` + selfSignedValue + `,"signingAlgorithm":"sha256WithRSA","subjectKeyIdentifier":"ski"}`
-	}
-	return "[" + cert(leafPem, false) + "," + cert(rootPem, true) + "]"
-}
 
 func legacyCertificateRequest() *cmapi.CertificateRequest {
 	return &cmapi.CertificateRequest{
@@ -126,7 +108,8 @@ func TestUpdateRequestBackfillsStatusAnnotationOnLegacyRequest(t *testing.T) {
 // The issuer must not touch Approved, whether nobody has decided yet or another approver
 // already has. That decision belongs to the cluster's approval policies.
 func TestHandleCompletedRequestLeavesApprovalToClusterPolicies(t *testing.T) {
-	issued := models.NewCertificate("issued-certificate-id", leafPem, "CN=test", false, "holder", "CN=ca", "rsa-2048",
+	chain := newTestChain(t)
+	issued := models.NewCertificate("issued-certificate-id", chain.leaf, "CN=test", false, "holder", "CN=ca", "rsa-2048",
 		[]models.CertificateMetadata{}, "webra", 1, 1, "pk", false, false, "01", "sha256WithRSA", []models.SubjectAlternateName{}, "sha256")
 	issued.SetOwner("owner")
 	issued.SetTeam("team")
@@ -164,14 +147,8 @@ func TestHandleCompletedRequestLeavesApprovalToClusterPolicies(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			issuer, _ := newIssuerForServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/api/v1/rfc5280/tc/") {
-					http.NotFound(w, r)
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(trustchainResponse()))
-			}))
+			issuer, _ := newIssuerForServer(t, trustchainServer(t, chain.leaf, http.StatusOK,
+				trustchainResponse(chainEntry{chain.leaf, false}, chainEntry{chain.root, true})))
 
 			certificateRequest := legacyCertificateRequest()
 			tc.prepare(certificateRequest)
@@ -192,11 +169,11 @@ func TestHandleCompletedRequestLeavesApprovalToClusterPolicies(t *testing.T) {
 			if ready == nil || ready.Status != cmmeta.ConditionTrue || ready.Reason != cmapi.CertificateRequestReasonIssued {
 				t.Errorf("Ready condition = %+v, want True/Issued", ready)
 			}
-			// buildPemTrustchain joins every certificate of the chain with a newline.
-			if string(certificateRequest.Status.Certificate) != leafPem+"\n" {
+			// Every certificate before the root is followed by a newline.
+			if string(certificateRequest.Status.Certificate) != chain.leaf+"\n" {
 				t.Errorf("Status.Certificate = %q, want the leaf", certificateRequest.Status.Certificate)
 			}
-			if string(certificateRequest.Status.CA) != rootPem {
+			if string(certificateRequest.Status.CA) != chain.root {
 				t.Errorf("Status.CA = %q, want the root", certificateRequest.Status.CA)
 			}
 

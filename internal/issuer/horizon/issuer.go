@@ -30,6 +30,7 @@ import (
 	"github.com/evertrust/horizon-go/v2/models"
 	"github.com/evertrust/horizon-go/v2/utils"
 	"github.com/evertrust/horizon-issuer/api/v1beta1"
+	"github.com/evertrust/trustcore/trustchain"
 	"github.com/evertrust/trustcore/x509cert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -417,9 +418,13 @@ func (r *HorizonIssuer) handleDeniedRequest(certificateRequest *cmapi.Certificat
 // handleCompletedRequest stores the issued certificate on the CertificateRequest and marks it Ready.
 // It does not set Approved: that is up to whatever approval policy the cluster runs.
 func (r *HorizonIssuer) handleCompletedRequest(request horizonRequest, certificateRequest *cmapi.CertificateRequest) (result ctrl.Result, err error) {
-	resp, _, err := r.Client.Rfc5280API.Rfc5280TcPem(context.Background(), request.GetCertificate().Certificate).Order("ltr").Execute()
+	chain, err := trustchain.Fetch(context.Background(), &r.Client, []byte(request.GetCertificate().Certificate), trustchain.LeafToRoot)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("%w: %v", errors.New("unable to build a trust chain for certificate"), err)
+		return ctrl.Result{}, fmt.Errorf("unable to build a trust chain for certificate: %w", err)
+	}
+	parts, err := trustchain.Split(chain)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("unable to build a trust chain for certificate: %w", err)
 	}
 
 	var certificate, ca string
@@ -451,7 +456,14 @@ func (r *HorizonIssuer) handleCompletedRequest(request horizonRequest, certifica
 			)
 		}
 	}()
-	certificate, ca = buildPemTrustchain(resp)
+	// Status.Certificate holds the leaf and the intermediates, Status.CA the root when the chain
+	// has one. When the root is left out, the certificate keeps the trailing newline the issuer
+	// has always written, so that its output does not change.
+	certificate = trustchain.JoinPEM(append([]trustchain.Certificate{parts.Leaf}, parts.Intermediates...))
+	if parts.Root != nil {
+		ca = parts.Root.PEM
+		certificate += "\n"
+	}
 
 	// We don't requeue this request since it is completed
 	return ctrl.Result{}, nil
