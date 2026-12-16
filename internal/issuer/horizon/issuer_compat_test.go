@@ -109,17 +109,12 @@ func TestUpdateRequestBackfillsStatusAnnotationOnLegacyRequest(t *testing.T) {
 // already has. That decision belongs to the cluster's approval policies.
 func TestHandleCompletedRequestLeavesApprovalToClusterPolicies(t *testing.T) {
 	chain := newTestChain(t)
-	issued := models.NewCertificate("issued-certificate-id", chain.leaf, "CN=test", false, "holder", "CN=ca", "rsa-2048",
-		[]models.CertificateMetadata{}, "webra", 1, 1, "pk", false, false, "01", "sha256WithRSA", []models.SubjectAlternateName{}, "sha256")
+	issued := issuedCertificate(chain.leaf)
 	issued.SetOwner("owner")
 	issued.SetTeam("team")
 	issued.SetContactEmail("owner@example.com")
 	issued.SetLabels([]models.LabelData{{Key: "env", Value: "test"}})
-	completed := &models.WebRAEnrollRequestOnGetResponse{
-		Id:          legacyRequestId,
-		Status:      models.REQUESTSTATUS_COMPLETED,
-		Certificate: *models.NewNullableCertificate(issued),
-	}
+	completed := completedRequest(t, issued)
 
 	tests := []struct {
 		name           string
