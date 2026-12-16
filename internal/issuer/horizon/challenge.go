@@ -27,23 +27,9 @@ import (
 	"github.com/evertrust/horizon-go/v2"
 	"github.com/evertrust/horizon-go/v2/models"
 	"github.com/evertrust/trustcore/horizonidentity"
+	"github.com/evertrust/trustcore/horizonrequest"
 	ctrl "sigs.k8s.io/controller-runtime"
 )
-
-func challengeFromRequest(request *models.WebRAEnrollRequestOnGetResponse) (string, bool) {
-	if request == nil || request.GetWorkflow() != string(models.WORKFLOW_ENROLL) || request.Status != models.REQUESTSTATUS_APPROVED {
-		return "", false
-	}
-	password := request.Password.Get()
-	if password == nil {
-		return "", false
-	}
-	challenge := password.Value.Get()
-	if challenge == nil || *challenge == "" {
-		return "", false
-	}
-	return *challenge, true
-}
 
 func (r *HorizonIssuer) ConsumeChallenge(ctx context.Context, request *models.WebRAEnrollRequestOnGetResponse, challenge string, certificateRequest *cmapi.CertificateRequest) (result ctrl.Result, err error) {
 	logger := ctrl.LoggerFrom(ctx)
@@ -53,7 +39,8 @@ func (r *HorizonIssuer) ConsumeChallenge(ctx context.Context, request *models.We
 	template := models.NewWebRAChallengeSubmitRequestTemplate()
 	template.SetCsr(string(certificateRequest.Spec.Request))
 
-	if !requestDefinesIdentity(request) {
+	// The CSR gives the subject and the SANs only when the template of the request does not.
+	if !horizonrequest.DefinesIdentity(request.Template.Subject, request.Template.Sans, request.Template.Extensions) {
 		csr, err := pki.DecodeX509CertificateRequestBytes(certificateRequest.Spec.Request)
 		if err != nil {
 			return r.handleFailedRequest(certificateRequest, err)
@@ -82,16 +69,10 @@ func (r *HorizonIssuer) ConsumeChallenge(ctx context.Context, request *models.We
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("%w: %v", errors.New("unable to fetch request from Horizon"), err)
 	}
-	fetched, err := requestFromGetResponse(completed)
+	fetched, err := supportedRequest(horizonrequest.FromGet(completed))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
 	return r.handleRequestStatus(fetched, certificateRequest)
-}
-
-func requestDefinesIdentity(request *models.WebRAEnrollRequestOnGetResponse) bool {
-	return len(request.Template.GetSubject()) > 0 ||
-		len(request.Template.GetSans()) > 0 ||
-		len(request.Template.GetExtensions()) > 0
 }
