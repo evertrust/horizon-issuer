@@ -19,10 +19,8 @@ package horizon
 import (
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/evertrust/horizon-go/v2"
-	"github.com/evertrust/horizon-go/v2/models"
 	horizonapi "github.com/evertrust/horizon-issuer/api/v1beta1"
 	"github.com/evertrust/trustcore/horizonclient"
 	"github.com/go-logr/logr"
@@ -76,42 +74,4 @@ func authFromSecret(secret corev1.Secret) (horizonclient.Auth, error) {
 	default:
 		return nil, fmt.Errorf("%s: %v", "Unsupported secret type", secret.Type)
 	}
-}
-
-func formatAPIError(err error) string {
-	if err == nil {
-		return ""
-	}
-	var apiErr *horizon.GenericOpenAPIError
-	if errors.As(err, &apiErr) {
-		if be, ok := apiErr.Model().(models.BasicError); ok {
-			if msg := formatBasicError(&be); msg != "" {
-				return msg
-			}
-		}
-	}
-	return err.Error()
-}
-
-func formatBasicError(be *models.BasicError) string {
-	var parts []string
-	if code := be.GetError(); code != "" {
-		parts = append(parts, code)
-	}
-	summary := be.GetTitle()
-	if summary == "" {
-		summary = be.GetMessage()
-	}
-	if be.HasDetail() {
-		detail := be.GetDetail()
-		if summary != "" && detail != "" {
-			summary = fmt.Sprintf("%s: %s", summary, detail)
-		} else if detail != "" {
-			summary = detail
-		}
-	}
-	if summary != "" {
-		parts = append(parts, summary)
-	}
-	return strings.Join(parts, " - ")
 }
