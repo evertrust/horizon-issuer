@@ -30,6 +30,7 @@ import (
 	"github.com/evertrust/horizon-go/v2/models"
 	"github.com/evertrust/horizon-go/v2/utils"
 	"github.com/evertrust/horizon-issuer/api/v1beta1"
+	"github.com/evertrust/trustcore/horizonerror"
 	"github.com/evertrust/trustcore/horizonrequest"
 	"github.com/evertrust/trustcore/trustchain"
 	"github.com/evertrust/trustcore/x509cert"
@@ -271,7 +272,7 @@ func (r *HorizonIssuer) CancelRequest(ctx context.Context, certificateRequest *c
 		}).
 		Execute()
 	if err != nil {
-		return fmt.Errorf("%w: %v", errors.New("unable to cancel request on Horizon"), formatAPIError(err))
+		return fmt.Errorf("%w: %v", errors.New("unable to cancel request on Horizon"), horizonerror.Message(err))
 	}
 	setRequestStatusAnnotation(certificateRequest, string(models.REQUESTSTATUS_CANCELED))
 
@@ -300,7 +301,7 @@ func (r *HorizonIssuer) RevokeCertificate(ctx context.Context, certificateReques
 		return false, nil
 	}
 
-	failure := fmt.Errorf("%w: %w", errRevokeCertificate, &apiError{inner: revokeErr, msg: formatAPIError(revokeErr)})
+	failure := fmt.Errorf("%w: %w", errRevokeCertificate, &apiError{inner: revokeErr, msg: horizonerror.Message(revokeErr)})
 
 	revoked, lookupErr := r.certificateIsRevoked(ctx, certificateRequest.Status.Certificate)
 	if lookupErr != nil {
@@ -311,7 +312,7 @@ func (r *HorizonIssuer) RevokeCertificate(ctx context.Context, certificateReques
 	}
 
 	logger.Info(fmt.Sprintf("Certificate of request %s is already revoked on Horizon", certificateRequest.UID),
-		"revocationError", formatAPIError(revokeErr))
+		"revocationError", horizonerror.Message(revokeErr))
 	return true, nil
 }
 
@@ -336,7 +337,7 @@ func (r *HorizonIssuer) certificateIsRevoked(ctx context.Context, certificatePem
 		CertificateFindRequest(models.FindCertificateByPemAsCertificateFindRequest(models.NewFindCertificateByPem(leafPem))).
 		Execute()
 	if err != nil {
-		return false, errors.New(formatAPIError(err))
+		return false, errors.New(horizonerror.Message(err))
 	}
 	if found == nil {
 		return false, errors.New("no certificate returned by Horizon")
@@ -355,7 +356,7 @@ func (r *HorizonIssuer) handlePendingRequest() (result ctrl.Result, err error) {
 }
 
 func (r *HorizonIssuer) handleFailedRequest(certificateRequest *cmapi.CertificateRequest, err error) (ctrl.Result, error) {
-	msg := formatAPIError(err)
+	msg := horizonerror.Message(err)
 	cmutil.SetCertificateRequestCondition(
 		certificateRequest,
 		cmapi.CertificateRequestConditionInvalidRequest,
