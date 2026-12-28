@@ -20,12 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 
 	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	"github.com/cert-manager/cert-manager/pkg/util/pki"
-	"github.com/evertrust/horizon-go/v2"
 	"github.com/evertrust/horizon-go/v2/models"
+	"github.com/evertrust/trustcore/horizonerror"
 	"github.com/evertrust/trustcore/horizonidentity"
 	"github.com/evertrust/trustcore/horizonrequest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -58,11 +57,15 @@ func (r *HorizonIssuer) ConsumeChallenge(ctx context.Context, request *models.We
 		WebRAChallengeSubmitRequest(*models.NewWebRAChallengeSubmitRequest(challenge, request.GetProfile(), *template)).
 		Execute()
 	if err != nil {
-		var apiErr *horizon.GenericOpenAPIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode() >= http.StatusBadRequest && apiErr.StatusCode() < http.StatusInternalServerError {
+		// Horizon refused the request itself: sending it again fails the same way, so the
+		// CertificateRequest is marked invalid. A refused authentication is not a fault of the
+		// request but of the issuer credentials or permissions, and a 408, a 429 or a network
+		// error may go away: both are retried.
+		switch horizonerror.Classify(err) {
+		case horizonerror.InvalidRequest, horizonerror.NotFound, horizonerror.Conflict:
 			return r.handleFailedRequest(certificateRequest, err)
 		}
-		return ctrl.Result{}, fmt.Errorf("unable to consume challenge: %s", formatAPIError(err))
+		return ctrl.Result{}, fmt.Errorf("unable to consume challenge: %s", horizonerror.Message(err))
 	}
 
 	completed, _, err := r.Client.RequestAPI.RequestGet(ctx, request.Id).Execute()
