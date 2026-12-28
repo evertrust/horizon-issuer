@@ -17,80 +17,65 @@ limitations under the License.
 package horizon
 
 import (
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 
 	"github.com/evertrust/horizon-go/v2"
 	"github.com/evertrust/horizon-go/v2/models"
 	horizonapi "github.com/evertrust/horizon-issuer/api/v1beta1"
+	"github.com/evertrust/trustcore/horizonclient"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 )
 
+// ClientFromIssuer builds the Horizon client of an issuer. It maps the
+// IssuerSpec and its authentication Secret to the trustcore options, and
+// trustcore builds the client: see horizonclient.Options for how the URL, the
+// CA bundle and the proxy are handled.
 func ClientFromIssuer(log logr.Logger, issuerSpec *horizonapi.IssuerSpec, secret corev1.Secret) (*horizon.APIClient, error) {
-	config := horizon.NewConfiguration()
-	issuerSpec.URL = strings.TrimSuffix(issuerSpec.URL, "/")
+	auth, err := authFromSecret(secret)
+	if err != nil {
+		return nil, err
+	}
 
-	config.Servers = horizon.ServerConfigurations{{
-		URL: issuerSpec.URL,
-	}}
-
-	config.Scheme = ""
-
-	tlsConfig := config.GetTlsConfig()
+	opts := horizonclient.Options{
+		URL:                issuerSpec.URL,
+		Auth:               auth,
+		InsecureSkipVerify: issuerSpec.SkipTLSVerify,
+	}
 	if issuerSpec.SkipTLSVerify {
 		log.Info("Skipping TLS verification. Not recommended in production.")
-		tlsConfig.InsecureSkipVerify = true
 	}
 	if issuerSpec.CaBundle != nil {
 		log.V(1).Info(fmt.Sprintf("Adding custom CA bundle to trust store: %q", *issuerSpec.CaBundle))
-		tlsConfig.RootCAs = x509.NewCertPool()
-		ok := tlsConfig.RootCAs.AppendCertsFromPEM([]byte(*issuerSpec.CaBundle))
-		if !ok {
-			return nil, fmt.Errorf("failed to parse root certificate")
-		}
+		opts.CABundlePEM = []byte(*issuerSpec.CaBundle)
 	}
-
 	if issuerSpec.Proxy != nil {
-		proxyUrl, err := url.Parse(*issuerSpec.Proxy)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %v", "Invalid proxy URL", err)
-		}
-		config.SetProxyUrl(proxyUrl)
+		opts.ProxyURL = *issuerSpec.Proxy
 	}
 
+	client, err := horizonclient.New(opts)
+	if err != nil {
+		if errors.Is(err, horizonclient.ErrMissingCredentials) || errors.Is(err, horizonclient.ErrInvalidClientCertificate) {
+			return nil, fmt.Errorf("secret %s: %w", secret.Name, err)
+		}
+		return nil, err
+	}
+	return client, nil
+}
+
+// authFromSecret reads the credentials of a kubernetes.io/tls Secret (client
+// certificate) or of an Opaque Secret (username and password).
+func authFromSecret(secret corev1.Secret) (horizonclient.Auth, error) {
 	switch secret.Type {
 	case corev1.SecretTypeTLS:
-		if _, ok := secret.Data["tls.crt"]; !ok {
-			return nil, fmt.Errorf("%s: %v", "Missing tls.crt in secret", secret.Name)
-		}
-		if _, ok := secret.Data["tls.key"]; !ok {
-			return nil, fmt.Errorf("%s: %v", "Missing tls.key in secret", secret.Name)
-		}
-
-		cert, err := tls.X509KeyPair(secret.Data["tls.crt"], secret.Data["tls.key"])
-		if err != nil {
-			return nil, fmt.Errorf("%s: %v", "Failed to load TLS certificate", err)
-		}
-		config.SetCertAuth(cert)
+		return horizonclient.ClientCertificatePEMAuth(secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey]), nil
 	case corev1.SecretTypeOpaque:
-		if _, ok := secret.Data["username"]; !ok {
-			return nil, fmt.Errorf("%s: %v", "Missing username in secret", secret.Name)
-		}
-		if _, ok := secret.Data["password"]; !ok {
-			return nil, fmt.Errorf("%s: %v", "Missing password in secret", secret.Name)
-		}
-		config.SetPasswordAuth(string(secret.Data["username"]), string(secret.Data["password"]))
+		return horizonclient.PasswordAuth(string(secret.Data["username"]), string(secret.Data["password"])), nil
 	default:
 		return nil, fmt.Errorf("%s: %v", "Unsupported secret type", secret.Type)
 	}
-
-	client := horizon.NewAPIClient(config)
-	return client, nil
 }
 
 func formatAPIError(err error) string {
