@@ -30,6 +30,7 @@ import (
 	"github.com/evertrust/horizon-go/v2/models"
 	"github.com/evertrust/horizon-go/v2/utils"
 	"github.com/evertrust/horizon-issuer/api/v1beta1"
+	"github.com/evertrust/trustcore/horizonrequest"
 	"github.com/evertrust/trustcore/trustchain"
 	"github.com/evertrust/trustcore/x509cert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -56,34 +57,17 @@ type HorizonIssuer struct {
 	PendingRequestInterval time.Duration
 }
 
-type horizonRequest interface {
-	GetId() string
-	GetStatus() models.RequestStatus
-	GetWorkflow() string
-	GetCertificate() models.Certificate
-	GetError() string
-}
-
-func requestFromSubmitResponse(response *models.RequestSubmit201Response) (horizonRequest, error) {
-	switch {
-	case response.WebRAEnrollRequestOnSubmitResponse != nil:
-		return response.WebRAEnrollRequestOnSubmitResponse, nil
-	case response.WebRARenewRequestOnSubmitResponse != nil:
-		return response.WebRARenewRequestOnSubmitResponse, nil
-	default:
-		return nil, errors.New("unsupported request type returned by Horizon on submit")
+// supportedRequest checks a request read by horizonrequest: the issuer only submits WebRA enroll
+// and renew requests, so any other request is an error. It takes the results of
+// horizonrequest.FromGet and horizonrequest.FromSubmit as they are.
+func supportedRequest(request horizonrequest.Request, err error) (horizonrequest.Request, error) {
+	if err != nil {
+		return horizonrequest.Request{}, err
 	}
-}
-
-func requestFromGetResponse(response *models.RequestGet200Response) (horizonRequest, error) {
-	switch {
-	case response.WebRAEnrollRequestOnGetResponse != nil:
-		return response.WebRAEnrollRequestOnGetResponse, nil
-	case response.WebRARenewRequestOnApproveResponse != nil:
-		return response.WebRARenewRequestOnApproveResponse, nil
-	default:
-		return nil, errors.New("unsupported request type returned by Horizon on get")
+	if err := request.Expect(models.MODULE_WEBRA, models.WORKFLOW_ENROLL, models.WORKFLOW_RENEW); err != nil {
+		return horizonrequest.Request{}, err
 	}
+	return request, nil
 }
 
 // SubmitEnrollRequest is used to initially submit a decentralized enrollement request
@@ -149,11 +133,11 @@ func (r *HorizonIssuer) SubmitEnrollRequest(ctx context.Context, issuer v1beta1.
 	}
 
 	// Update the request with the Horizon request ID
-	submitted, err := requestFromSubmitResponse(request)
+	submitted, err := supportedRequest(horizonrequest.FromSubmit(request))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	certificateRequest.Annotations[RequestIdAnnotation] = submitted.GetId()
+	certificateRequest.Annotations[RequestIdAnnotation] = submitted.ID
 	certificateRequest.Annotations[RequestStatusAnnotation] = string(models.REQUESTSTATUS_PENDING)
 
 	cmutil.SetCertificateRequestCondition(
@@ -192,11 +176,11 @@ func (r *HorizonIssuer) SubmitRenewRequest(ctx context.Context, issuer v1beta1.I
 	}
 
 	// Update the request with the Horizon request ID
-	submitted, err := requestFromSubmitResponse(request)
+	submitted, err := supportedRequest(horizonrequest.FromSubmit(request))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	certificateRequest.Annotations[RequestIdAnnotation] = submitted.GetId()
+	certificateRequest.Annotations[RequestIdAnnotation] = submitted.ID
 	certificateRequest.Annotations[RequestStatusAnnotation] = string(models.REQUESTSTATUS_PENDING)
 
 	cmutil.SetCertificateRequestCondition(
@@ -220,16 +204,14 @@ func (r *HorizonIssuer) UpdateRequest(ctx context.Context, certificateRequest *c
 		return ctrl.Result{}, fmt.Errorf("%w: %v", errors.New("unable to fetch request from Horizon"), err)
 	}
 
-	fetched, err := requestFromGetResponse(request)
+	fetched, err := supportedRequest(horizonrequest.FromGet(request))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	logger.Info(fmt.Sprintf("Handling %s request %s", fetched.GetStatus(), certificateRequest.UID))
-	if fetched.GetStatus() == models.REQUESTSTATUS_APPROVED {
-		if challenge, ok := challengeFromRequest(request.WebRAEnrollRequestOnGetResponse); ok {
-			return r.ConsumeChallenge(ctx, request.WebRAEnrollRequestOnGetResponse, challenge, certificateRequest)
-		}
+	logger.Info(fmt.Sprintf("Handling %s request %s", fetched.Status, certificateRequest.UID))
+	if challenge, ok := fetched.Challenge(); ok {
+		return r.ConsumeChallenge(ctx, request.WebRAEnrollRequestOnGetResponse, challenge, certificateRequest)
 	}
 
 	return r.handleRequestStatus(fetched, certificateRequest)
@@ -238,25 +220,25 @@ func (r *HorizonIssuer) UpdateRequest(ctx context.Context, certificateRequest *c
 // handleRequestStatus dispatches a request fetched from Horizon to the handler matching
 // its status. Requests that are still moving through the workflow are requeued, finished
 // ones are reported on the CertificateRequest.
-func (r *HorizonIssuer) handleRequestStatus(request horizonRequest, certificateRequest *cmapi.CertificateRequest) (result ctrl.Result, err error) {
-	switch request.GetStatus() {
+func (r *HorizonIssuer) handleRequestStatus(request horizonrequest.Request, certificateRequest *cmapi.CertificateRequest) (result ctrl.Result, err error) {
+	switch request.Status {
 	case models.REQUESTSTATUS_COMPLETED:
 		return r.handleCompletedRequest(request, certificateRequest)
 	case models.REQUESTSTATUS_PENDING, models.REQUESTSTATUS_APPROVED, models.REQUESTSTATUS_PROCESSING, models.REQUESTSTATUS_IN_PROGRESS:
-		setRequestStatusAnnotation(certificateRequest, string(request.GetStatus()))
+		setRequestStatusAnnotation(certificateRequest, string(request.Status))
 		return r.handlePendingRequest()
 	case models.REQUESTSTATUS_DENIED, models.REQUESTSTATUS_CANCELED:
-		return r.handleDeniedRequest(certificateRequest, request.GetStatus())
+		return r.handleDeniedRequest(certificateRequest, request.Status)
 	case models.REQUESTSTATUS_FAILED:
 		setRequestStatusAnnotation(certificateRequest, string(models.REQUESTSTATUS_FAILED))
 		msg := "request failed on Horizon"
-		if reason := request.GetError(); reason != "" {
+		if reason := request.Error; reason != "" {
 			msg = fmt.Sprintf("%s: %s", msg, reason)
 		}
 		return r.handleFailedRequest(certificateRequest, errors.New(msg))
 	}
 
-	return ctrl.Result{}, errors.New("invalid request status " + string(request.GetStatus()))
+	return ctrl.Result{}, errors.New("invalid request status " + string(request.Status))
 }
 
 func (r *HorizonIssuer) CancelRequest(ctx context.Context, certificateRequest *cmapi.CertificateRequest) error {
@@ -271,12 +253,12 @@ func (r *HorizonIssuer) CancelRequest(ctx context.Context, certificateRequest *c
 	if err != nil {
 		return fmt.Errorf("%w: %v", errors.New("unable to fetch request from Horizon"), err)
 	}
-	fetched, err := requestFromGetResponse(request)
+	fetched, err := supportedRequest(horizonrequest.FromGet(request))
 	if err != nil {
 		return err
 	}
-	if fetched.GetStatus() != models.REQUESTSTATUS_PENDING {
-		logger.Info(fmt.Sprintf("Request %s is %s on Horizon, nothing to cancel", requestId, fetched.GetStatus()))
+	if fetched.Status != models.REQUESTSTATUS_PENDING {
+		logger.Info(fmt.Sprintf("Request %s is %s on Horizon, nothing to cancel", requestId, fetched.Status))
 		return nil
 	}
 
@@ -285,7 +267,7 @@ func (r *HorizonIssuer) CancelRequest(ctx context.Context, certificateRequest *c
 		RequestCancelRequest(models.RequestCancelRequest{
 			Id:       requestId,
 			Module:   models.MODULE_WEBRA,
-			Workflow: models.Workflow(fetched.GetWorkflow()),
+			Workflow: fetched.Workflow,
 		}).
 		Execute()
 	if err != nil {
@@ -417,8 +399,12 @@ func (r *HorizonIssuer) handleDeniedRequest(certificateRequest *cmapi.Certificat
 
 // handleCompletedRequest stores the issued certificate on the CertificateRequest and marks it Ready.
 // It does not set Approved: that is up to whatever approval policy the cluster runs.
-func (r *HorizonIssuer) handleCompletedRequest(request horizonRequest, certificateRequest *cmapi.CertificateRequest) (result ctrl.Result, err error) {
-	chain, err := trustchain.Fetch(context.Background(), &r.Client, []byte(request.GetCertificate().Certificate), trustchain.LeafToRoot)
+func (r *HorizonIssuer) handleCompletedRequest(request horizonrequest.Request, certificateRequest *cmapi.CertificateRequest) (result ctrl.Result, err error) {
+	issued, err := request.Certificate()
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	chain, err := trustchain.Fetch(context.Background(), &r.Client, []byte(issued.Certificate), trustchain.LeafToRoot)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("unable to build a trust chain for certificate: %w", err)
 	}
@@ -436,7 +422,6 @@ func (r *HorizonIssuer) handleCompletedRequest(request horizonRequest, certifica
 			if certificateRequest.Annotations == nil {
 				certificateRequest.Annotations = make(map[string]string)
 			}
-			issued := request.GetCertificate()
 			certificateRequest.Annotations[RequestStatusAnnotation] = string(models.REQUESTSTATUS_COMPLETED)
 			certificateRequest.Annotations[CertificateIdAnnotation] = issued.GetId()
 			certificateRequest.Annotations[OwnerAnnotation] = issued.GetOwner()

@@ -35,7 +35,6 @@ import (
 
 	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	"github.com/evertrust/horizon-go/v2/models"
-	"github.com/evertrust/horizon-go/v2/utils"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -44,6 +43,8 @@ const (
 	testOrganization    = "EverTrust"
 	testUnitRD          = "R&D"
 	testUnitIntegration = "Integration"
+
+	challengeSubmitPath = "/api/v1/challenge/submit"
 )
 
 func newCSR(t *testing.T, template x509.CertificateRequest) *x509.CertificateRequest {
@@ -64,65 +65,61 @@ func newCSR(t *testing.T, template x509.CertificateRequest) *x509.CertificateReq
 	return csr
 }
 
-func TestChallengeFromRequest(t *testing.T) {
-	secret := func(value string) models.NullableSecretString {
-		return *models.NewNullableSecretString(&models.SecretString{Value: *utils.NewNullableString(&value)})
-	}
+func encodeCSR(csr *x509.CertificateRequest) []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr.Raw})
+}
 
+// The challenge is consumed only for an approved enroll request that holds a non-empty one.
+// Any other request follows its status.
+func TestUpdateRequestConsumesTheChallengeOfApprovedEnrollRequests(t *testing.T) {
+	const holdsChallenge = `{"value":"challenge"}`
 	tests := []struct {
 		name          string
-		request       models.WebRAEnrollRequestOnGetResponse
+		workflow      models.Workflow
+		status        models.RequestStatus
+		password      string
 		wantChallenge string
-		wantOk        bool
 	}{
-		{
-			name: "approved enroll request holding a challenge",
-			request: models.WebRAEnrollRequestOnGetResponse{
-				Workflow: string(models.WORKFLOW_ENROLL),
-				Status:   models.REQUESTSTATUS_APPROVED,
-				Password: secret("challenge"),
-			},
-			wantChallenge: "challenge",
-			wantOk:        true,
-		},
-		{
-			name: "approved enroll request without challenge",
-			request: models.WebRAEnrollRequestOnGetResponse{
-				Workflow: string(models.WORKFLOW_ENROLL),
-				Status:   models.REQUESTSTATUS_APPROVED,
-			},
-		},
-		{
-			name: "approved enroll request with an empty challenge",
-			request: models.WebRAEnrollRequestOnGetResponse{
-				Workflow: string(models.WORKFLOW_ENROLL),
-				Status:   models.REQUESTSTATUS_APPROVED,
-				Password: secret(""),
-			},
-		},
-		{
-			name: "pending enroll request",
-			request: models.WebRAEnrollRequestOnGetResponse{
-				Workflow: string(models.WORKFLOW_ENROLL),
-				Status:   models.REQUESTSTATUS_PENDING,
-				Password: secret("challenge"),
-			},
-		},
-		{
-			name: "approved renew request",
-			request: models.WebRAEnrollRequestOnGetResponse{
-				Workflow: string(models.WORKFLOW_RENEW),
-				Status:   models.REQUESTSTATUS_APPROVED,
-				Password: secret("challenge"),
-			},
-		},
+		{name: "approved enroll request holding a challenge", workflow: models.WORKFLOW_ENROLL, status: models.REQUESTSTATUS_APPROVED, password: holdsChallenge, wantChallenge: "challenge"},
+		{name: "approved enroll request without challenge", workflow: models.WORKFLOW_ENROLL, status: models.REQUESTSTATUS_APPROVED, password: `null`},
+		{name: "approved enroll request with an empty challenge", workflow: models.WORKFLOW_ENROLL, status: models.REQUESTSTATUS_APPROVED, password: `{"value":""}`},
+		{name: "pending enroll request", workflow: models.WORKFLOW_ENROLL, status: models.REQUESTSTATUS_PENDING, password: holdsChallenge},
+		{name: "approved renew request", workflow: models.WORKFLOW_RENEW, status: models.REQUESTSTATUS_APPROVED, password: holdsChallenge},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			challenge, ok := challengeFromRequest(&tt.request)
-			if challenge != tt.wantChallenge || ok != tt.wantOk {
-				t.Errorf("challengeFromRequest() = (%q, %v), want (%q, %v)", challenge, ok, tt.wantChallenge, tt.wantOk)
+	csr := newCSR(t, x509.CertificateRequest{Subject: pkix.Name{CommonName: testDNSName}})
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var submitted struct {
+				Challenge string `json:"challenge"`
+			}
+			issuer, _ := newIssuerForServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == challengeSubmitPath:
+					if err := json.NewDecoder(r.Body).Decode(&submitted); err != nil {
+						t.Errorf("unable to read the challenge submit body: %v", err)
+					}
+					_, _ = w.Write([]byte(`{"certificate":"dummy"}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/requests/"+legacyRequestId:
+					_, _ = w.Write([]byte(requestResponse(models.MODULE_WEBRA, tc.workflow, tc.status, `,"password":`+tc.password)))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+
+			certificateRequest := legacyCertificateRequest()
+			certificateRequest.Spec.Request = encodeCSR(csr)
+			result, err := issuer.UpdateRequest(context.Background(), certificateRequest)
+			if err != nil {
+				t.Fatalf("UpdateRequest() error = %v", err)
+			}
+			if submitted.Challenge != tc.wantChallenge {
+				t.Errorf("submitted challenge = %q, want %q", submitted.Challenge, tc.wantChallenge)
+			}
+			if result.RequeueAfter == 0 {
+				t.Errorf("expected the %s request to be requeued, got %+v", tc.status, result)
 			}
 		})
 	}
@@ -229,6 +226,11 @@ func TestConsumeChallengeSendsIdentityFromCSR(t *testing.T) {
 			csr:      withIdentity,
 		},
 		{
+			name:     "template defining the extensions sends no subject and no SANs",
+			template: `{"extensions":[{"type":"ms_template","value":"from-template"}]}`,
+			csr:      withIdentity,
+		},
+		{
 			name:     "CSR without subject and SANs sends no subject and no SANs",
 			template: `{}`,
 			csr:      withoutIdentity,
@@ -241,7 +243,7 @@ func TestConsumeChallengeSendsIdentityFromCSR(t *testing.T) {
 			issuer, _ := newIssuerForServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch {
-				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/challenge/submit":
+				case r.Method == http.MethodPost && r.URL.Path == challengeSubmitPath:
 					body, err := io.ReadAll(r.Body)
 					if err != nil {
 						t.Errorf("unable to read the challenge submit body: %v", err)
@@ -269,7 +271,7 @@ func TestConsumeChallengeSendsIdentityFromCSR(t *testing.T) {
 					Annotations: map[string]string{RequestIdAnnotation: "enroll-request-id"},
 				},
 				Spec: cmapi.CertificateRequestSpec{
-					Request: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: tc.csr.Raw}),
+					Request: encodeCSR(tc.csr),
 				},
 			}
 

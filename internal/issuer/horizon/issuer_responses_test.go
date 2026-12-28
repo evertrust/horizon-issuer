@@ -21,7 +21,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
-	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,6 +32,7 @@ import (
 	cmmeta "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
 	horizon "github.com/evertrust/horizon-go/v2"
 	"github.com/evertrust/horizon-go/v2/models"
+	"github.com/evertrust/trustcore/horizonrequest"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/evertrust/horizon-issuer/api/v1beta1"
@@ -149,32 +150,67 @@ func TestUpdateRequestHandlesRenewWorkflow(t *testing.T) {
 	}
 }
 
-func TestRequestFromResponsesSelectsPopulatedVariant(t *testing.T) {
-	const enrollId, renewId = "enroll", "renew"
-	enroll := &models.WebRAEnrollRequestOnSubmitResponse{Id: enrollId}
-	renew := &models.WebRARenewRequestOnSubmitResponse{Id: renewId}
+// requestResponse is a request as Horizon returns it on submit and on get, with extra appended to
+// its properties.
+func requestResponse(module models.Module, workflow models.Workflow, status models.RequestStatus, extra string) string {
+	return `{"module":"` + string(module) + `","workflow":"` + string(workflow) + `","_id":"` + legacyRequestId + `","holderId":"holder",
+		"lastModificationDate":1,"profile":"issuer","registrationDate":1,"removeAt":1,"template":{},
+		"status":"` + string(status) + `"` + extra + `}`
+}
 
-	if got, err := requestFromSubmitResponse(&models.RequestSubmit201Response{WebRAEnrollRequestOnSubmitResponse: enroll}); err != nil || got.GetId() != enrollId {
-		t.Errorf("enroll submit variant: got %v, %v", got, err)
-	}
-	if got, err := requestFromSubmitResponse(&models.RequestSubmit201Response{WebRARenewRequestOnSubmitResponse: renew}); err != nil || got.GetId() != renewId {
-		t.Errorf("renew submit variant: got %v, %v", got, err)
-	}
-	if _, err := requestFromSubmitResponse(&models.RequestSubmit201Response{}); err == nil {
-		t.Error("expected an error when no supported submit variant is populated")
+// The issuer only submits WebRA enroll and renew requests, so it refuses to handle any other one.
+func TestSupportedRequest(t *testing.T) {
+	tests := []struct {
+		module   models.Module
+		workflow models.Workflow
+		wantErr  error
+	}{
+		{module: models.MODULE_WEBRA, workflow: models.WORKFLOW_ENROLL},
+		{module: models.MODULE_WEBRA, workflow: models.WORKFLOW_RENEW},
+		{module: models.MODULE_WEBRA, workflow: models.WORKFLOW_REVOKE, wantErr: horizonrequest.ErrUnexpectedRequest},
+		{module: models.MODULE_WEBRA, workflow: models.WORKFLOW_UPDATE, wantErr: horizonrequest.ErrUnexpectedRequest},
+		{module: models.MODULE_WEBRA, workflow: models.WORKFLOW_RECOVER, wantErr: horizonrequest.ErrUnexpectedRequest},
+		{module: models.MODULE_EST, workflow: models.WORKFLOW_ENROLL, wantErr: horizonrequest.ErrUnexpectedRequest},
+		{module: models.MODULE_SCEP, workflow: models.WORKFLOW_ENROLL, wantErr: horizonrequest.ErrUnexpectedRequest},
 	}
 
-	fetchedEnroll := &models.WebRAEnrollRequestOnGetResponse{Id: enrollId}
-	fetchedRenew := &models.WebRARenewRequestOnApproveResponse{Id: renewId}
-	if got, err := requestFromGetResponse(&models.RequestGet200Response{WebRAEnrollRequestOnGetResponse: fetchedEnroll}); err != nil || got.GetId() != enrollId {
-		t.Errorf("enroll get variant: got %v, %v", got, err)
+	for _, tc := range tests {
+		t.Run(string(tc.module)+" "+string(tc.workflow), func(t *testing.T) {
+			body := []byte(requestResponse(tc.module, tc.workflow, models.REQUESTSTATUS_PENDING, ""))
+			check := func(source string, request horizonrequest.Request, err error) {
+				t.Helper()
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("%s: error = %v, want %v", source, err, tc.wantErr)
+				}
+				if tc.wantErr == nil && (request.ID != legacyRequestId || request.Workflow != tc.workflow) {
+					t.Errorf("%s: request = %v, want the %s request %s", source, request, tc.workflow, legacyRequestId)
+				}
+			}
+
+			var submitted models.RequestSubmit201Response
+			if err := json.Unmarshal(body, &submitted); err != nil {
+				t.Fatal(err)
+			}
+			request, err := supportedRequest(horizonrequest.FromSubmit(&submitted))
+			check("submit", request, err)
+
+			var fetched models.RequestGet200Response
+			if err := json.Unmarshal(body, &fetched); err != nil {
+				t.Fatal(err)
+			}
+			request, err = supportedRequest(horizonrequest.FromGet(&fetched))
+			check("get", request, err)
+		})
 	}
-	if got, err := requestFromGetResponse(&models.RequestGet200Response{WebRARenewRequestOnApproveResponse: fetchedRenew}); err != nil || got.GetId() != renewId {
-		t.Errorf("renew get variant: got %v, %v", got, err)
-	}
-	if _, err := requestFromGetResponse(&models.RequestGet200Response{}); err == nil {
-		t.Error("expected an error when no supported get variant is populated")
-	}
+
+	t.Run("no request", func(t *testing.T) {
+		if _, err := supportedRequest(horizonrequest.FromSubmit(nil)); !errors.Is(err, horizonrequest.ErrNoResponse) {
+			t.Errorf("submit: error = %v, want %v", err, horizonrequest.ErrNoResponse)
+		}
+		if _, err := supportedRequest(horizonrequest.FromGet(&models.RequestGet200Response{})); !errors.Is(err, horizonrequest.ErrNoResponse) {
+			t.Errorf("get: error = %v, want %v", err, horizonrequest.ErrNoResponse)
+		}
+	})
 }
 
 // Enroll request as Horizon returns it once an approver has released the challenge.
@@ -203,14 +239,14 @@ func TestConsumeChallengeFollowsRequestStatus(t *testing.T) {
 	}
 
 	csr := newCSR(t, x509.CertificateRequest{Subject: pkix.Name{CommonName: testDNSName}})
-	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr.Raw})
+	csrPEM := encodeCSR(csr)
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			issuer, _ := newIssuerForServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch {
-				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/challenge/submit":
+				case r.Method == http.MethodPost && r.URL.Path == challengeSubmitPath:
 					_, _ = w.Write([]byte(`{"certificate":"dummy"}`))
 				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/requests/enroll-request-id":
 					_, _ = w.Write([]byte(tc.response))

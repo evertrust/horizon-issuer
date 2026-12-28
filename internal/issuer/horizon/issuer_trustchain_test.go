@@ -36,6 +36,7 @@ import (
 	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmmeta "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
 	"github.com/evertrust/horizon-go/v2/models"
+	"github.com/evertrust/trustcore/horizonrequest"
 	"github.com/evertrust/trustcore/trustchain"
 )
 
@@ -142,13 +143,42 @@ func trustchainServer(t *testing.T, wantCertificate string, status int, body str
 	})
 }
 
-func completedRequest(certificatePem string) *models.WebRAEnrollRequestOnGetResponse {
-	issued := models.NewCertificate("issued-certificate-id", certificatePem, "CN=test", false, "holder", "CN=ca", "ec-256",
+// completedRequest is a completed enroll request, read from Horizon, that holds certificate.
+func completedRequest(t *testing.T, certificate *models.Certificate) horizonrequest.Request {
+	t.Helper()
+	request, err := supportedRequest(horizonrequest.FromGet(&models.RequestGet200Response{
+		WebRAEnrollRequestOnGetResponse: &models.WebRAEnrollRequestOnGetResponse{
+			Id:          legacyRequestId,
+			Module:      string(models.MODULE_WEBRA),
+			Workflow:    string(models.WORKFLOW_ENROLL),
+			Status:      models.REQUESTSTATUS_COMPLETED,
+			Certificate: *models.NewNullableCertificate(certificate),
+		},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return request
+}
+
+func issuedCertificate(certificatePem string) *models.Certificate {
+	return models.NewCertificate("issued-certificate-id", certificatePem, "CN=test", false, "holder", "CN=ca", "ec-256",
 		[]models.CertificateMetadata{}, "webra", 1, 1, "pk", false, false, "01", "sha256WithECDSA", []models.SubjectAlternateName{}, "sha256")
-	return &models.WebRAEnrollRequestOnGetResponse{
-		Id:          legacyRequestId,
-		Status:      models.REQUESTSTATUS_COMPLETED,
-		Certificate: *models.NewNullableCertificate(issued),
+}
+
+func TestHandleCompletedRequestWithoutCertificate(t *testing.T) {
+	issuer, _ := newIssuerForServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected call to Horizon: %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	certificateRequest := legacyCertificateRequest()
+
+	_, err := issuer.handleCompletedRequest(completedRequest(t, nil), certificateRequest)
+	if !errors.Is(err, horizonrequest.ErrMissingCertificate) {
+		t.Fatalf("handleCompletedRequest() error = %v, want %v", err, horizonrequest.ErrMissingCertificate)
+	}
+	if ready := cmutil.GetCertificateRequestCondition(certificateRequest, cmapi.CertificateRequestConditionReady); ready != nil {
+		t.Errorf("Ready condition = %+v, want none so that the request is retried", ready)
 	}
 }
 
@@ -226,7 +256,7 @@ func TestHandleCompletedRequestStoresTheTrustChain(t *testing.T) {
 			issuer, _ := newIssuerForServer(t, trustchainServer(t, tc.issued, status, tc.response))
 			certificateRequest := legacyCertificateRequest()
 
-			_, err := issuer.handleCompletedRequest(completedRequest(tc.issued), certificateRequest)
+			_, err := issuer.handleCompletedRequest(completedRequest(t, issuedCertificate(tc.issued)), certificateRequest)
 
 			ready := cmutil.GetCertificateRequestCondition(certificateRequest, cmapi.CertificateRequestConditionReady)
 			if tc.wantErr != nil {
