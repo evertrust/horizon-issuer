@@ -19,6 +19,7 @@ package horizon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -26,6 +27,7 @@ import (
 
 	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	"github.com/evertrust/horizon-go/v2/models"
+	"github.com/evertrust/trustcore/horizonworkflow"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -118,5 +120,36 @@ func TestCancelRequestReportsHorizonErrors(t *testing.T) {
 	}
 	if got := certificateRequest.Annotations[RequestStatusAnnotation]; got == string(models.REQUESTSTATUS_CANCELED) {
 		t.Errorf("request-status must not say canceled when Horizon refused the cancel")
+	}
+	if !errors.Is(err, horizonworkflow.ErrCancelFailed) {
+		t.Errorf("CancelRequest() error = %v, want it to wrap %v", err, horizonworkflow.ErrCancelFailed)
+	}
+	// The message names the Horizon problem, not the HTTP status horizon-go writes.
+	if !strings.Contains(err.Error(), "SEC-PERM-001 - Insufficient privileges") || strings.Contains(err.Error(), "403 Forbidden") {
+		t.Errorf("CancelRequest() error = %q, want it to name the Horizon problem", err)
+	}
+}
+
+// A request Horizon cannot return is reported, and nothing is canceled.
+func TestCancelRequestReportsUnknownRequests(t *testing.T) {
+	cancels := 0
+	issuer, _ := newIssuerForServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			cancels++
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"REQ-001","title":"Request not found","status":404}`))
+	}))
+
+	err := issuer.CancelRequest(context.Background(), legacyCertificateRequest())
+	if !errors.Is(err, horizonworkflow.ErrGetFailed) {
+		t.Fatalf("CancelRequest() error = %v, want it to wrap %v", err, horizonworkflow.ErrGetFailed)
+	}
+	if !strings.Contains(err.Error(), "REQ-001 - Request not found") {
+		t.Errorf("CancelRequest() error = %q, want it to name the Horizon problem", err)
+	}
+	if cancels != 0 {
+		t.Errorf("cancel sent %d times, want 0", cancels)
 	}
 }

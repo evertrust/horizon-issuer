@@ -18,9 +18,9 @@ package horizon
 
 import (
 	"context"
-	"encoding/pem"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	cmutil "github.com/cert-manager/cert-manager/pkg/api/util"
@@ -32,8 +32,8 @@ import (
 	"github.com/evertrust/horizon-issuer/api/v1beta1"
 	"github.com/evertrust/trustcore/horizonerror"
 	"github.com/evertrust/trustcore/horizonrequest"
+	"github.com/evertrust/trustcore/horizonworkflow"
 	"github.com/evertrust/trustcore/trustchain"
-	"github.com/evertrust/trustcore/x509cert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 )
@@ -219,18 +219,20 @@ func (r *HorizonIssuer) UpdateRequest(ctx context.Context, certificateRequest *c
 }
 
 // handleRequestStatus dispatches a request fetched from Horizon to the handler matching
-// its status. Requests that are still moving through the workflow are requeued, finished
-// ones are reported on the CertificateRequest.
+// its status. Requests that are still moving through the workflow, as horizonworkflow.IsPending
+// tells, are requeued, finished ones are reported on the CertificateRequest.
+//
+// A canceled request is reported like a denied one: the CertificateRequest fails either way.
 func (r *HorizonIssuer) handleRequestStatus(request horizonrequest.Request, certificateRequest *cmapi.CertificateRequest) (result ctrl.Result, err error) {
-	switch request.Status {
-	case models.REQUESTSTATUS_COMPLETED:
+	switch status := request.Status; {
+	case status == models.REQUESTSTATUS_COMPLETED:
 		return r.handleCompletedRequest(request, certificateRequest)
-	case models.REQUESTSTATUS_PENDING, models.REQUESTSTATUS_APPROVED, models.REQUESTSTATUS_PROCESSING, models.REQUESTSTATUS_IN_PROGRESS:
-		setRequestStatusAnnotation(certificateRequest, string(request.Status))
+	case horizonworkflow.IsPending(status):
+		setRequestStatusAnnotation(certificateRequest, string(status))
 		return r.handlePendingRequest()
-	case models.REQUESTSTATUS_DENIED, models.REQUESTSTATUS_CANCELED:
-		return r.handleDeniedRequest(certificateRequest, request.Status)
-	case models.REQUESTSTATUS_FAILED:
+	case status == models.REQUESTSTATUS_DENIED, status == models.REQUESTSTATUS_CANCELED:
+		return r.handleDeniedRequest(certificateRequest, status)
+	case status == models.REQUESTSTATUS_FAILED:
 		setRequestStatusAnnotation(certificateRequest, string(models.REQUESTSTATUS_FAILED))
 		msg := "request failed on Horizon"
 		if reason := request.Error; reason != "" {
@@ -242,6 +244,9 @@ func (r *HorizonIssuer) handleRequestStatus(request horizonrequest.Request, cert
 	return ctrl.Result{}, errors.New("invalid request status " + string(request.Status))
 }
 
+// CancelRequest cancels on Horizon the request of a CertificateRequest that an approver on the
+// cluster denied. horizonworkflow.Cancel only cancels a request that is still pending, with the
+// workflow Horizon returned for it: a request in any other status is left as it is.
 func (r *HorizonIssuer) CancelRequest(ctx context.Context, certificateRequest *cmapi.CertificateRequest) error {
 	logger := ctrl.LoggerFrom(ctx)
 
@@ -250,100 +255,43 @@ func (r *HorizonIssuer) CancelRequest(ctx context.Context, certificateRequest *c
 		return nil
 	}
 
-	request, _, err := r.Client.RequestAPI.RequestGet(ctx, requestId).Execute()
+	result, err := horizonworkflow.Cancel(ctx, &r.Client, requestId)
 	if err != nil {
-		return fmt.Errorf("%w: %v", errors.New("unable to fetch request from Horizon"), err)
+		return withHorizonProblem(err)
 	}
-	fetched, err := supportedRequest(horizonrequest.FromGet(request))
-	if err != nil {
-		return err
-	}
-	if fetched.Status != models.REQUESTSTATUS_PENDING {
-		logger.Info(fmt.Sprintf("Request %s is %s on Horizon, nothing to cancel", requestId, fetched.Status))
+	if !result.Canceled {
+		logger.Info(fmt.Sprintf("Request %s is %s on Horizon, nothing to cancel", requestId, result.Request.Status))
 		return nil
 	}
 
-	logger.Info(fmt.Sprintf("Canceling request %s on Horizon", requestId))
-	_, _, err = r.Client.RequestAPI.RequestCancel(ctx).
-		RequestCancelRequest(models.RequestCancelRequest{
-			Id:       requestId,
-			Module:   models.MODULE_WEBRA,
-			Workflow: fetched.Workflow,
-		}).
-		Execute()
-	if err != nil {
-		return fmt.Errorf("%w: %v", errors.New("unable to cancel request on Horizon"), horizonerror.Message(err))
-	}
+	logger.Info(fmt.Sprintf("Canceled request %s on Horizon", requestId))
 	setRequestStatusAnnotation(certificateRequest, string(models.REQUESTSTATUS_CANCELED))
 
 	return nil
 }
 
-// RevokeCertificate revokes the certificate issued for the request on Horizon.
+// RevokeCertificate revokes the certificate issued for the request on Horizon, by its PEM.
 //
 // Horizon refuses to revoke a certificate twice, and a certificate can be revoked before its
-// request is deleted, for example by a holder policy when a newer certificate is issued. So when
-// the revocation fails, the certificate is looked up on Horizon by its PEM. If Horizon holds it
-// as revoked, there is nothing left to do and alreadyRevoked is true. In every other case the
-// revocation error is returned so that the deletion is retried.
+// request is deleted, for example by a holder policy when a newer certificate is issued.
+// horizonworkflow.Revoke then looks the leaf up on Horizon: if Horizon holds it as revoked, there
+// is nothing left to do and alreadyRevoked is true. In every other case the error is returned so
+// that the deletion is retried.
 func (r *HorizonIssuer) RevokeCertificate(ctx context.Context, certificateRequest *cmapi.CertificateRequest) (alreadyRevoked bool, err error) {
 	logger := ctrl.LoggerFrom(ctx)
 
 	logger.Info(fmt.Sprintf("Sending revocation request for request %s", certificateRequest.UID))
-	certificatePem := string(certificateRequest.Status.Certificate)
-	_, _, revokeErr := r.Client.RequestAPI.RequestSubmit(ctx).
-		RequestSubmitRequest(models.WebRARevokeRequestOnSubmitAsRequestSubmitRequest(&models.WebRARevokeRequestOnSubmit{
-			Workflow:       string(models.WORKFLOW_REVOKE),
-			CertificatePem: *utils.NewNullableString(&certificatePem),
-		})).
-		Execute()
-	if revokeErr == nil {
-		return false, nil
-	}
-
-	failure := fmt.Errorf("%w: %w", errRevokeCertificate, &apiError{inner: revokeErr, msg: horizonerror.Message(revokeErr)})
-
-	revoked, lookupErr := r.certificateIsRevoked(ctx, certificateRequest.Status.Certificate)
-	if lookupErr != nil {
-		return false, fmt.Errorf("%w (could not check whether it is already revoked: %v)", failure, lookupErr)
-	}
-	if !revoked {
-		return false, failure
-	}
-
-	logger.Info(fmt.Sprintf("Certificate of request %s is already revoked on Horizon", certificateRequest.UID),
-		"revocationError", horizonerror.Message(revokeErr))
-	return true, nil
-}
-
-var errRevokeCertificate = errors.New("unable to revoke certificate on Horizon")
-
-// certificateIsRevoked looks the leaf certificate up on Horizon by its PEM and reports whether
-// Horizon holds it as revoked.
-func (r *HorizonIssuer) certificateIsRevoked(ctx context.Context, certificatePem []byte) (bool, error) {
-	// The request holds the leaf first, followed by the rest of the chain when there is one.
-	// PEMToDER rather than ParsePEM: the leaf is only sent back to Horizon, so its DER is not
-	// parsed, and a certificate that crypto/x509 refuses can still be looked up.
-	ders, err := x509cert.PEMToDER(certificatePem)
-	if err == nil && len(ders) == 0 {
-		err = x509cert.ErrNoCertificate
-	}
+	result, err := horizonworkflow.Revoke(ctx, &r.Client, horizonworkflow.RevokeOptions{
+		CertificatePEM: string(certificateRequest.Status.Certificate),
+	})
 	if err != nil {
-		return false, fmt.Errorf("certificate of the request: %w", err)
-	}
-	leafPem := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ders[0]}))
-
-	found, _, err := r.Client.CertificateAPI.CertificateFind(ctx).
-		CertificateFindRequest(models.FindCertificateByPemAsCertificateFindRequest(models.NewFindCertificateByPem(leafPem))).
-		Execute()
-	if err != nil {
-		return false, errors.New(horizonerror.Message(err))
-	}
-	if found == nil {
-		return false, errors.New("no certificate returned by Horizon")
+		return false, withHorizonProblem(err)
 	}
 
-	return found.Certificate.GetRevoked(), nil
+	if result.AlreadyRevoked {
+		logger.Info(fmt.Sprintf("Certificate of request %s is already revoked on Horizon", certificateRequest.UID))
+	}
+	return result.AlreadyRevoked, nil
 }
 
 func (r *HorizonIssuer) handlePendingRequest() (result ctrl.Result, err error) {
@@ -368,6 +316,8 @@ func (r *HorizonIssuer) handleFailedRequest(certificateRequest *cmapi.Certificat
 	return ctrl.Result{}, &apiError{inner: err, msg: msg}
 }
 
+// apiError is an error whose message is not the one of the error it wraps: errors.Is, errors.As
+// and horizonerror still see the wrapped error, the message is written for the user.
 type apiError struct {
 	inner error
 	msg   string
@@ -375,6 +325,23 @@ type apiError struct {
 
 func (e *apiError) Error() string { return e.msg }
 func (e *apiError) Unwrap() error { return e.inner }
+
+// withHorizonProblem returns err with the Horizon problem it carries, "code - title: detail", in
+// its message in place of the HTTP status that horizon-go writes as the text of its error. The
+// trustcore errors wrap the horizon-go error as it is, so without this the message would only say
+// "400 Bad Request". err is returned as it is when it carries no problem.
+func withHorizonProblem(err error) error {
+	var openAPIErr *horizon.GenericOpenAPIError
+	if !errors.As(err, &openAPIErr) {
+		return err
+	}
+	status, problem := openAPIErr.Error(), horizonerror.Message(openAPIErr)
+	msg := err.Error()
+	if status == "" || problem == status || !strings.Contains(msg, status) {
+		return err
+	}
+	return &apiError{inner: err, msg: strings.Replace(msg, status, problem, 1)}
+}
 
 // handleDeniedRequest marks the CertificateRequest as failed when Horizon denied or canceled the
 // request. cert-manager only treats two things as a failed issuance: a Denied condition, which

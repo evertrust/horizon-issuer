@@ -36,6 +36,8 @@ import (
 
 	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	"github.com/evertrust/horizon-go/v2/models"
+	"github.com/evertrust/trustcore/horizonerror"
+	"github.com/evertrust/trustcore/horizonworkflow"
 )
 
 const alreadyRevokedResponse = `{"error":"TEST-ERROR","title":"Certificate is already revoked","message":"Certificate is already revoked","status":400}`
@@ -155,7 +157,7 @@ func TestRevokeCertificate(t *testing.T) {
 				if !strings.Contains(err.Error(), tc.wantErr) {
 					t.Errorf("RevokeCertificate() error = %q, want it to contain %q", err, tc.wantErr)
 				}
-				if tc.wantRevokeErrMsg && !errors.Is(err, errRevokeCertificate) {
+				if tc.wantRevokeErrMsg && !errors.Is(err, horizonworkflow.ErrRevokeFailed) {
 					t.Errorf("RevokeCertificate() error = %q, want it to say the revocation failed", err)
 				}
 			}
@@ -229,7 +231,6 @@ func TestRevokeCertificateSkipsBlocksThatAreNotCertificates(t *testing.T) {
 // returned, with the reason the lookup was not made.
 func TestRevokeCertificateWithoutCertificateIsNotLookedUp(t *testing.T) {
 	for name, certificate := range map[string]string{
-		"empty":          "",
 		"blank":          " \n",
 		"no certificate": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("not a key")})),
 		"not PEM at all": "not a certificate",
@@ -240,10 +241,10 @@ func TestRevokeCertificateWithoutCertificateIsNotLookedUp(t *testing.T) {
 
 			certificateRequest := &cmapi.CertificateRequest{Status: cmapi.CertificateRequestStatus{Certificate: []byte(certificate)}}
 			alreadyRevoked, err := issuer.RevokeCertificate(context.Background(), certificateRequest)
-			if !errors.Is(err, errRevokeCertificate) {
+			if !errors.Is(err, horizonworkflow.ErrRevokeFailed) {
 				t.Fatalf("RevokeCertificate() error = %v, want it to say the revocation failed", err)
 			}
-			if !strings.Contains(err.Error(), "could not check whether it is already revoked") {
+			if !strings.Contains(err.Error(), "could not check whether the certificate is already revoked") {
 				t.Errorf("RevokeCertificate() error = %q, want it to say the lookup was not made", err)
 			}
 			if alreadyRevoked {
@@ -253,6 +254,47 @@ func TestRevokeCertificateWithoutCertificateIsNotLookedUp(t *testing.T) {
 				t.Errorf("certificate looked up %d times, want 0", horizon.lookups)
 			}
 		})
+	}
+}
+
+// A request without any certificate is not sent to Horizon at all.
+func TestRevokeCertificateWithEmptyCertificateIsNotSent(t *testing.T) {
+	horizon := &fakeHorizonForRevoke{revokeStatus: http.StatusBadRequest, revokeBody: alreadyRevokedResponse}
+	issuer, _ := newIssuerForServer(t, horizon)
+
+	alreadyRevoked, err := issuer.RevokeCertificate(context.Background(), &cmapi.CertificateRequest{})
+	if !errors.Is(err, horizonworkflow.ErrInvalidRevokeTarget) {
+		t.Fatalf("RevokeCertificate() error = %v, want %v", err, horizonworkflow.ErrInvalidRevokeTarget)
+	}
+	if alreadyRevoked {
+		t.Error("alreadyRevoked = true, want false")
+	}
+	if horizon.revokes != 0 || horizon.lookups != 0 {
+		t.Errorf("Horizon called %d times to revoke and %d times to look up, want 0", horizon.revokes, horizon.lookups)
+	}
+}
+
+// The message of a refused revocation names the Horizon problem, not the HTTP status horizon-go
+// writes, and the error can still be classified by horizonerror.
+func TestRevokeCertificateErrorCarriesTheHorizonProblem(t *testing.T) {
+	issued := newTestCertificatePEM(t, "issued.example")
+	horizon := &fakeHorizonForRevoke{
+		revokeStatus: http.StatusBadRequest,
+		revokeBody:   horizonError("Invalid request", http.StatusBadRequest),
+		lookup:       horizonCertificate(issued, false),
+	}
+	issuer, _ := newIssuerForServer(t, horizon)
+
+	certificateRequest := &cmapi.CertificateRequest{Status: cmapi.CertificateRequestStatus{Certificate: []byte(issued)}}
+	_, err := issuer.RevokeCertificate(context.Background(), certificateRequest)
+	if err == nil {
+		t.Fatal("RevokeCertificate() error = nil, want one")
+	}
+	if want := "revoking the certificate failed: TEST-ERROR - Invalid request"; err.Error() != want {
+		t.Errorf("RevokeCertificate() error = %q, want %q", err, want)
+	}
+	if kind := horizonerror.Classify(err); kind != horizonerror.InvalidRequest {
+		t.Errorf("horizonerror.Classify() = %v, want %v", kind, horizonerror.InvalidRequest)
 	}
 }
 
