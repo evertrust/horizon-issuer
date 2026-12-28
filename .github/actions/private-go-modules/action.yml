@@ -1,0 +1,74 @@
+name: Private Go modules
+description: >-
+  Lets the go command fetch the private github.com/evertrust/trustcore module. GOPRIVATE, set in
+  mise.toml, makes go fetch it with git; this rewrites its URL so git authenticates with a
+  short-lived, read-only token of the TrustCore GitHub App. The credentials come from Vault through
+  OIDC, which GitHub does not grant to pull requests from forks: on those this action fails.
+
+  This repository is public: its workflow logs, artifacts and caches can be read from outside.
+  Never cache ~/go/pkg/mod, ~/.cache/go-build or ~/.cache/golangci-lint in a job that runs this
+  action, never upload them as artifacts, and never print the module sources.
+
+# A composite action cannot read the vars context: the caller passes the Vault settings.
+inputs:
+  vault-addr:
+    description: Vault address (vars.VAULT_ADDR)
+    required: true
+  vault-auth-method:
+    description: Vault auth method (vars.VAULT_AUTH_METHOD)
+    required: true
+  vault-auth-path:
+    description: Vault auth path (vars.VAULT_AUTH_PATH)
+    required: true
+
+outputs:
+  token:
+    description: >-
+      The read-only trustcore token, masked in the logs, for builds that cannot use the git config
+      of the runner (a Docker build). Pass it only as a BuildKit secret, never as a build argument.
+    value: ${{ steps.trustcore-token.outputs.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch the TrustCore GitHub App credentials via Vault
+      uses: hashicorp/vault-action@v4
+      with:
+        url: ${{ inputs.vault-addr }}
+        method: ${{ inputs.vault-auth-method }}
+        path: ${{ inputs.vault-auth-path }}
+        secrets: |
+          ci/data/global/TrustCore TRUSTCORE_APP_ID | TRUSTCORE_APP_ID ;
+          ci/data/global/TrustCore TRUSTCORE_KEY | TRUSTCORE_APP_KEY ;
+
+    # Read-only token limited to evertrust/trustcore, valid one hour, masked in the logs.
+    - name: Create a TrustCore GitHub App token
+      id: trustcore-token
+      uses: actions/create-github-app-token@v3
+      with:
+        client-id: ${{ env.TRUSTCORE_APP_ID }}
+        private-key: ${{ env.TRUSTCORE_APP_KEY }}
+        owner: evertrust
+        repositories: trustcore
+        permission-contents: read
+
+    - name: Authenticate git for github.com/evertrust/trustcore
+      shell: bash
+      env:
+        TOKEN: ${{ steps.trustcore-token.outputs.token }}
+      run: |
+        if [ -z "$TOKEN" ]; then
+          echo "::error::No token to read the private trustcore module"
+          exit 1
+        fi
+        echo "::add-mask::$TOKEN"
+        git config --global url."https://x-access-token:${TOKEN}@github.com/evertrust/trustcore".insteadOf "https://github.com/evertrust/trustcore"
+        # Same value as mise.toml, for the steps that run go outside mise (golangci-lint-action).
+        echo "GOPRIVATE=github.com/evertrust/trustcore" >> "$GITHUB_ENV"
+
+    # The app key is only needed to create the token: drop it from the job environment.
+    - name: Clear the TrustCore GitHub App credentials
+      shell: bash
+      run: |
+        echo "TRUSTCORE_APP_ID=" >> "$GITHUB_ENV"
+        echo "TRUSTCORE_APP_KEY=" >> "$GITHUB_ENV"

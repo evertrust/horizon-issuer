@@ -10,9 +10,21 @@ jobs:
   lint:
     name: Run on Ubuntu
     runs-on: ubuntu-latest
+    # id-token: Vault login for the TrustCore GitHub App credentials.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Clone the code
         uses: actions/checkout@v4
+
+      # Read access to the private trustcore module. Keep it before any step that runs go.
+      - name: Authenticate the private Go modules
+        uses: ./.github/actions/private-go-modules
+        with:
+          vault-addr: ${{ vars.VAULT_ADDR }}
+          vault-auth-method: ${{ vars.VAULT_AUTH_METHOD }}
+          vault-auth-path: ${{ vars.VAULT_AUTH_PATH }}
 
       - name: Setup Mise
         uses: jdx/mise-action@v2
@@ -22,6 +34,9 @@ jobs:
         with:
           install-mode: none # golangci-lint is managed by Mise
           problem-matchers: true # required since we don't use actions/setup-go
+          # Public repository: pull requests from forks can restore the caches of master, and the
+          # golangci-lint cache holds analysis data of the private trustcore module.
+          skip-cache: true
 
       - name: Check license headers in e2e tests
         run: golangci-lint run --build-tags e2e --enable-only goheader ./...

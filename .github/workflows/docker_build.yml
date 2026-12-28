@@ -66,6 +66,14 @@ jobs:
           username: ${{ env.REGISTRY_USERNAME }}
           password: ${{ env.REGISTRY_PASSWORD }}
 
+      # Read access to the private trustcore module. Keep it before any step that runs go.
+      - name: Authenticate the private Go modules
+        uses: ./.github/actions/private-go-modules
+        with:
+          vault-addr: ${{ vars.VAULT_ADDR }}
+          vault-auth-method: ${{ vars.VAULT_AUTH_METHOD }}
+          vault-auth-path: ${{ vars.VAULT_AUTH_PATH }}
+
       - name: Setup Mise
         uses: jdx/mise-action@v2
 

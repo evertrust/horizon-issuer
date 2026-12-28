@@ -6,7 +6,8 @@ toolchain go1.27.5
 
 require (
 	github.com/cert-manager/cert-manager v1.19.6
-	github.com/evertrust/horizon-go/v2 v2.11.0
+	github.com/evertrust/horizon-go/v2 v2.11.5
+	github.com/evertrust/trustcore v0.0.0-20261214135020-d2b03a184cc2
 	github.com/go-logr/logr v1.4.4
 	github.com/onsi/ginkgo/v2 v2.22.0
 	github.com/onsi/gomega v1.36.1

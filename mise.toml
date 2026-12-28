@@ -11,6 +11,10 @@ golangci-lint = "2.15.0"
 "aqua:jqlang/jq" = "1.8.1"
 
 [env]
+# github.com/evertrust/trustcore is a private module: go fetches it with git, skipping the public
+# module proxy and checksum database, so its path and versions are never sent to them. Only this
+# module: the public github.com/evertrust/* modules keep going through the proxy.
+GOPRIVATE = "github.com/evertrust/trustcore"
 KIND_CLUSTER = "horizon-issuer-test-e2e"
 # Minor versions below this one are not scanned anymore
 SCAN_MIN_VERSION = "2.0"

@@ -40,9 +40,9 @@ func TestFormatBasicError(t *testing.T) {
 			name: "code title and detail",
 			be: func() models.BasicError {
 				be := models.BasicError{
-					Error:   errCode,
-					Title:   errTitle,
-					Status:  400,
+					Error:   new(errCode),
+					Title:   new(errTitle),
+					Status:  new(int64(400)),
 					Message: errTitle,
 				}
 				be.SetDetail(detail)
@@ -53,22 +53,22 @@ func TestFormatBasicError(t *testing.T) {
 		{
 			name: "code and title without detail",
 			be: models.BasicError{
-				Error: errCode,
-				Title: errTitle,
+				Error: new(errCode),
+				Title: new(errTitle),
 			},
 			want: errCode + " - " + errTitle,
 		},
 		{
 			name: "title only",
 			be: models.BasicError{
-				Title: errTitle,
+				Title: new(errTitle),
 			},
 			want: errTitle,
 		},
 		{
 			name: "falls back to message when title is empty",
 			be: models.BasicError{
-				Error:   "SEC-AUTH-002",
+				Error:   new("SEC-AUTH-002"),
 				Message: "Invalid credentials",
 			},
 			want: "SEC-AUTH-002 - Invalid credentials",
@@ -86,8 +86,8 @@ func TestFormatBasicError(t *testing.T) {
 			name: "must not contain the upstream %!s formatting marker",
 			be: func() models.BasicError {
 				be := models.BasicError{
-					Error: errCode,
-					Title: errTitle,
+					Error: new(errCode),
+					Title: new(errTitle),
 				}
 				be.SetDetail(detail)
 				return be
