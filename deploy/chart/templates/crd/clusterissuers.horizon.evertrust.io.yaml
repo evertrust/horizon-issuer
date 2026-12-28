@@ -81,8 +81,10 @@ spec:
                     additionalProperties:
                       type: string
                     description: |-
-                      Labels is a map of labels that that
+                      Labels is a map of labels that
                       will be attached to issued certificates.
+                      A label with an empty value is ignored: it does not change
+                      the value set elsewhere or by the Horizon profile.
                     type: object
                   owner:
                     description: Owner will set the certificate ownership to the given
@@ -116,8 +118,10 @@ spec:
                     additionalProperties:
                       type: string
                     description: |-
-                      Labels is a map of labels that that
+                      Labels is a map of labels that
                       will be attached to issued certificates.
+                      A label with an empty value is ignored: it does not change
+                      the value set elsewhere or by the Horizon profile.
                     type: object
                   owner:
                     description: Owner will set the certificate ownership to the given

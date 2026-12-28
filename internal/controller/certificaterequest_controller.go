@@ -31,8 +31,7 @@ import (
 	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmmeta "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
 	"github.com/cert-manager/cert-manager/pkg/util/pki"
-	"github.com/evertrust/horizon-go/v2/models"
-	"github.com/evertrust/horizon-go/v2/utils"
+	"github.com/evertrust/trustcore/horizonlabel"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -488,7 +487,13 @@ func findConditionByType(conditions []cmapi.CertificateRequestCondition, conditi
 	return nil
 }
 
-func (r *CertificateRequestReconciler) certificateMetadata(ctx context.Context, certificateRequest *cmapi.CertificateRequest) ([]models.RequestLabelElement, *string, *string, *string, error) {
+// certificateMetadata returns the labels, owner, team and contact email to send to Horizon for a
+// CertificateRequest. Each value comes from, in increasing priority: the DefaultTemplate of the
+// issuer, the annotations of the Ingress, the annotations of the Certificate and the
+// OverrideTemplate of the issuer. The labels are sorted by key (horizonlabel.FromMap), so the same
+// CertificateRequest always sends the same labels in the same order. A label with an empty value
+// is skipped, see setLabel.
+func (r *CertificateRequestReconciler) certificateMetadata(ctx context.Context, certificateRequest *cmapi.CertificateRequest) ([]horizonlabel.Label, *string, *string, *string, error) {
 	certificate, err := issuerutil.CertificateFromRequest(r.Client, ctx, certificateRequest)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -521,12 +526,7 @@ func (r *CertificateRequestReconciler) certificateMetadata(ctx context.Context, 
 		if issuerSpec.DefaultTemplate.ContactEmail != nil {
 			contactEmail = *issuerSpec.DefaultTemplate.ContactEmail
 		}
-		if len(issuerSpec.DefaultTemplate.Labels) > 0 {
-			// Override labels with those from the issuer
-			for k, v := range issuerSpec.DefaultTemplate.Labels {
-				labels[k] = v
-			}
-		}
+		setLabels(labels, issuerSpec.DefaultTemplate.Labels)
 	}
 
 	annotations := make(map[string]string)
@@ -553,8 +553,8 @@ func (r *CertificateRequestReconciler) certificateMetadata(ctx context.Context, 
 		case horizonissuer.ContactEmailAnnotation:
 			contactEmail = v
 		default:
-			if strings.HasPrefix(k, fmt.Sprintf("%s.", horizonissuer.LabelAnnotation)) {
-				labels[strings.TrimPrefix(k, fmt.Sprintf("%s.", horizonissuer.LabelAnnotation))] = v
+			if key, ok := strings.CutPrefix(k, horizonissuer.LabelAnnotation+"."); ok {
+				setLabel(labels, key, v)
 			}
 		}
 	}
@@ -569,23 +569,7 @@ func (r *CertificateRequestReconciler) certificateMetadata(ctx context.Context, 
 		if issuerSpec.OverrideTemplate.ContactEmail != nil {
 			contactEmail = *issuerSpec.OverrideTemplate.ContactEmail
 		}
-		if len(issuerSpec.OverrideTemplate.Labels) > 0 {
-			// Override labels with those from the issuer
-			for k, v := range issuerSpec.OverrideTemplate.Labels {
-				labels[k] = v
-			}
-		}
-	}
-
-	// Convert labels to LabelElements for Horizon
-	labelElements := make([]models.RequestLabelElement, 0)
-	for k, v := range labels {
-		labelValue := &utils.NullableString{}
-		labelValue.Set(&v)
-		labelElements = append(labelElements, models.RequestLabelElement{
-			Label: k,
-			Value: *labelValue,
-		})
+		setLabels(labels, issuerSpec.OverrideTemplate.Labels)
 	}
 
 	// Send nil instead of an empty string if the value is not set
@@ -599,7 +583,28 @@ func (r *CertificateRequestReconciler) certificateMetadata(ctx context.Context, 
 		contactEmailPtr = &contactEmail
 	}
 
-	return labelElements, ownerPtr, teamPtr, contactEmailPtr, nil
+	return horizonlabel.FromMap(labels), ownerPtr, teamPtr, contactEmailPtr, nil
+}
+
+// setLabels copies the labels of an issuer template into labels with setLabel.
+func setLabels(labels map[string]string, from map[string]string) {
+	for key, value := range from {
+		setLabel(labels, key, value)
+	}
+}
+
+// setLabel sets a label read from an issuer template or an annotation in labels, replacing the
+// value of an earlier source.
+//
+// A label with an empty value is skipped: an empty value means that the source does not set the
+// label, so the value of an earlier source, or else the one of the Horizon template, is kept.
+// trustcore refuses a label without a value (horizonlabel.ErrEmptyValue), and an annotation or a
+// map entry left empty, for example by a Helm value that is not set, should not make the request
+// fail. An empty key is not skipped: horizonlabel.Merge refuses it and the request fails.
+func setLabel(labels map[string]string, key, value string) {
+	if value != "" {
+		labels[key] = value
+	}
 }
 
 // issuerFromRequest returns the Issuer of a given CertificateRequest.

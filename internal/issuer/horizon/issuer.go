@@ -31,6 +31,7 @@ import (
 	"github.com/evertrust/horizon-go/v2/utils"
 	"github.com/evertrust/horizon-issuer/api/v1beta1"
 	"github.com/evertrust/trustcore/horizonerror"
+	"github.com/evertrust/trustcore/horizonlabel"
 	"github.com/evertrust/trustcore/horizonrequest"
 	"github.com/evertrust/trustcore/horizonworkflow"
 	"github.com/evertrust/trustcore/trustchain"
@@ -74,7 +75,12 @@ func supportedRequest(request horizonrequest.Request, err error) (horizonrequest
 // SubmitEnrollRequest is used to initially submit a decentralized enrollement request
 // to an Horizon instance, from a certificate request object. It is run only once in a CSR lifecycle,
 // and sets an annotation on the CertificateRequest object to ensure it is not run again.
-func (r *HorizonIssuer) SubmitEnrollRequest(ctx context.Context, issuer v1beta1.IssuerSpec, labels []models.RequestLabelElement, owner *string, team *string, contactEmail *string, certificateRequest *cmapi.CertificateRequest) (result ctrl.Result, err error) {
+//
+// labels are merged with the labels of the Horizon template by horizonlabel.Merge: a label of the
+// template that labels do not set is kept as the template defines it, a label that labels set takes
+// their value, and a label the template does not define is added after the labels of the
+// template. A label with an empty key or value makes the request fail.
+func (r *HorizonIssuer) SubmitEnrollRequest(ctx context.Context, issuer v1beta1.IssuerSpec, labels []horizonlabel.Label, owner *string, team *string, contactEmail *string, certificateRequest *cmapi.CertificateRequest) (result ctrl.Result, err error) {
 	logger := ctrl.LoggerFrom(ctx)
 
 	logger.Info(fmt.Sprintf("Submitting enrollment request %s to profile %s", certificateRequest.UID, issuer.Profile))
@@ -102,7 +108,6 @@ func (r *HorizonIssuer) SubmitEnrollRequest(ctx context.Context, issuer v1beta1.
 	req.Template.SetSubject(models.TemplateIndexElementsFromResponse(template.WebRAEnrollRequestOnTemplateResponse.Template.GetSubject()))
 	req.Template.SetSans(models.TemplateSansFromResponse(template.WebRAEnrollRequestOnTemplateResponse.Template.GetSans()))
 	req.Template.SetExtensions(models.TemplateExtensionsFromResponse(template.WebRAEnrollRequestOnTemplateResponse.Template.GetExtensions()))
-	req.Template.SetLabels(models.TemplateLabelsFromResponse(template.WebRAEnrollRequestOnTemplateResponse.Template.GetLabels()))
 	req.Template.SetContactEmail(models.TemplateContactEmailFromResponse(template.WebRAEnrollRequestOnTemplateResponse.Template.GetContactEmail()))
 	req.Template.SetOwner(models.TemplateOwnerFromResponse(template.WebRAEnrollRequestOnTemplateResponse.Template.GetOwner()))
 	req.Template.SetTeam(models.TemplateTeamFromResponse(template.WebRAEnrollRequestOnTemplateResponse.Template.GetTeam()))
@@ -118,8 +123,13 @@ func (r *HorizonIssuer) SubmitEnrollRequest(ctx context.Context, issuer v1beta1.
 	if contactEmail != nil {
 		req.Template.ContactEmail.Get().SetValue(*contactEmail)
 	}
-	// We don't merge labels with whats returned from the template
-	req.Template.SetLabels(labels)
+	requestLabels, err := horizonlabel.Merge(
+		models.TemplateLabelsFromResponse(template.WebRAEnrollRequestOnTemplateResponse.Template.GetLabels()),
+		labels, horizonlabel.MergeOptions{})
+	if err != nil {
+		return r.handleFailedRequest(certificateRequest, err)
+	}
+	req.Template.SetLabels(requestLabels)
 
 	request, _, err := r.Client.RequestAPI.RequestSubmit(ctx).
 		RequestSubmitRequest(models.WebRAEnrollRequestOnSubmitAsRequestSubmitRequest(&req)).

@@ -73,8 +73,10 @@ type IssuerSpec struct {
 }
 
 type IssuerTemplate struct {
-	// Labels is a map of labels that that
+	// Labels is a map of labels that
 	// will be attached to issued certificates.
+	// A label with an empty value is ignored: it does not change
+	// the value set elsewhere or by the Horizon profile.
 	Labels map[string]string `json:"labels,omitempty"`
 
 	// Owner will set the certificate ownership to the given value.
