@@ -130,24 +130,3 @@ func formatBasicError(be *models.BasicError) string {
 	}
 	return strings.Join(parts, " - ")
 }
-
-// buildPemTrustchain constructs a PEM-encoded leaf-to-root trust chain, given a collection
-// of rfc5280.CfCertificate objects in the leaf-to-root order. If present at the end of the chain,
-// the certification authority will also be returned.
-func buildPemTrustchain(certs []models.CFCertificateResponse) (chain string, ca string) {
-	for i, certificate := range certs {
-		if i == len(certs)-1 {
-			if certificate.SelfSigned {
-				// We found a root CA. Add it to the secret ca.crt key.
-				ca = certificate.Pem
-			} else {
-				// Else, we just proceed to append it to our trustchain.
-				chain += certificate.Pem
-			}
-		} else {
-			// Append cert at the end of our trustchain
-			chain += certificate.Pem + "\n"
-		}
-	}
-	return chain, ca
-}
